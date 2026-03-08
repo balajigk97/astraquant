@@ -1,0 +1,116 @@
+"""
+AstraQuant – Telegram notifications
+Sends real-time trade alerts, daily summaries, and risk warnings to your phone.
+
+Setup:
+  1. Open Telegram → search @BotFather → /newbot → copy the token
+  2. Start a chat with your new bot, send any message
+  3. Visit https://api.telegram.org/bot<TOKEN>/getUpdates → copy your chat_id
+  4. Add to .env:
+       TELEGRAM_BOT_TOKEN=123456789:ABC-...
+       TELEGRAM_CHAT_ID=987654321
+"""
+from __future__ import annotations
+
+import os
+import requests
+
+_BASE = "https://api.telegram.org/bot{token}/sendMessage"
+
+
+def _token() -> str:
+    return os.getenv("TELEGRAM_BOT_TOKEN", "")
+
+
+def _chat_id() -> str:
+    return os.getenv("TELEGRAM_CHAT_ID", "")
+
+
+def enabled() -> bool:
+    return bool(_token() and _chat_id())
+
+
+def send(text: str, parse_mode: str = "HTML") -> bool:
+    """Send a message. Returns True on success, False if disabled or failed."""
+    if not enabled():
+        return False
+    try:
+        r = requests.post(
+            _BASE.format(token=_token()),
+            json={"chat_id": _chat_id(), "text": text, "parse_mode": parse_mode},
+            timeout=10,
+        )
+        return r.ok
+    except Exception as e:
+        print(f"  [TG] send failed: {e}")
+        return False
+
+
+# ── Formatted alert helpers ────────────────────────────────────────────────────
+
+def alert_buy(symbol: str, dollars: float, weight: float,
+              news_score: float, news_sentiment: str, dry_run: bool = False) -> None:
+    mode = "📋 PAPER" if dry_run else "✅ LIVE"
+    send(
+        f"{mode} <b>BUY {symbol}</b>\n"
+        f"💵 Amount:  <code>${dollars:,.2f}</code>\n"
+        f"⚖️  Weight:  <code>{weight:.1%}</code>\n"
+        f"📰 News:    <code>{news_sentiment} ({news_score:+.2f})</code>"
+    )
+
+
+def alert_sell(symbol: str, pnl_pct: float, quantity: float,
+               reason: str, dry_run: bool = False) -> None:
+    mode = "📋 PAPER" if dry_run else "✅ LIVE"
+    emoji = "🟢" if pnl_pct >= 0 else "🔴"
+    send(
+        f"{mode} <b>SELL {symbol}</b>\n"
+        f"{emoji} P&amp;L:    <code>{pnl_pct:+.2%}</code>\n"
+        f"📦 Qty:     <code>{quantity:.4f}</code>\n"
+        f"📌 Reason:  {reason}"
+    )
+
+
+def alert_pdt_block(symbol: str, pnl_pct: float) -> None:
+    send(
+        f"🛡 <b>PDT BLOCK – {symbol}</b>\n"
+        f"Would sell at {pnl_pct:+.2%} but was bought today.\n"
+        f"Will re-evaluate tomorrow."
+    )
+
+
+def alert_risk_gate_fail(reasons: list[str]) -> None:
+    body = "\n".join(f"• {r}" for r in reasons)
+    send(f"🚨 <b>Risk Gate FAILED – no buys today</b>\n{body}")
+
+
+def alert_cycle_summary(sells: int, buys: int, cash: float,
+                        equity: float, mode: str) -> None:
+    send(
+        f"📊 <b>AstraQuant Cycle Complete [{mode}]</b>\n"
+        f"🔴 Sells:  <code>{sells}</code>\n"
+        f"🟢 Buys:   <code>{buys}</code>\n"
+        f"💵 Cash:   <code>${cash:,.2f}</code>\n"
+        f"📈 Equity: <code>${equity:,.2f}</code>"
+    )
+
+
+def alert_market_open(equity: float, cash: float, positions: int) -> None:
+    send(
+        f"🔔 <b>Market Open – AstraQuant Active</b>\n"
+        f"📈 Equity:    <code>${equity:,.2f}</code>\n"
+        f"💵 Cash:      <code>${cash:,.2f}</code>\n"
+        f"📦 Positions: <code>{positions}</code>"
+    )
+
+
+def alert_daemon_started(mode: str, interval_min: int) -> None:
+    send(
+        f"🚀 <b>AstraQuant Daemon Started [{mode}]</b>\n"
+        f"⏱ Checking every <code>{interval_min} min</code> during market hours\n"
+        f"📱 You'll receive alerts for every trade."
+    )
+
+
+def alert_error(context: str, error: str) -> None:
+    send(f"⚠️ <b>AstraQuant Error</b>\n📍 {context}\n❌ {error}")

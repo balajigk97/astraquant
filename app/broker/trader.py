@@ -1,0 +1,291 @@
+"""
+AstraQuant – Core trading logic
+Implements sell-on-target, stop-loss, news-filtered buys, and rebalancing.
+
+PDT PROTECTION: Never sell a position that was bought on the same calendar day.
+(Pattern Day Trader rule — accounts < $25k get restricted after 4 day trades in 5 days)
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+from datetime import datetime, timezone, date
+
+from app.broker.robinhood import (
+    get_positions,
+    buy_fractional,
+    sell_position,
+)
+from app.broker.news import get_news_sentiment, llm_sentiment
+from app.notify import telegram as tg
+
+_TRADE_LOG_DIR = "outputs/trades"
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _today_et() -> str:
+    """Return today's date string in US/Eastern time (YYYY-MM-DD)."""
+    try:
+        import pytz
+        et = datetime.now(pytz.timezone("US/Eastern"))
+    except Exception:
+        et = datetime.utcnow()
+    return et.strftime("%Y-%m-%d")
+
+
+def _load_latest_allocation() -> dict | None:
+    files = sorted(glob.glob("outputs/allocations/alloc_*.json"), reverse=True)
+    if not files:
+        return None
+    with open(files[0]) as f:
+        return json.load(f)
+
+
+def _log_trade(action: str, symbol: str, details: dict) -> dict:
+    os.makedirs(_TRADE_LOG_DIR, exist_ok=True)
+    entry = {"timestamp_utc": _utc_now(), "action": action, "symbol": symbol, **details}
+    date_str = datetime.utcnow().strftime("%Y%m%d")
+    log_path = os.path.join(_TRADE_LOG_DIR, f"trades_{date_str}.json")
+    existing: list = []
+    if os.path.exists(log_path):
+        try:
+            with open(log_path) as f:
+                existing = json.load(f)
+        except Exception:
+            existing = []
+    existing.append(entry)
+    with open(log_path, "w") as f:
+        json.dump(existing, f, indent=2)
+    return entry
+
+
+# ── PDT guard ─────────────────────────────────────────────────────────────────
+
+def _get_today_buys_from_log() -> set[str]:
+    """Return symbols bought today from our local trade log."""
+    date_str = datetime.utcnow().strftime("%Y%m%d")
+    log_path = os.path.join(_TRADE_LOG_DIR, f"trades_{date_str}.json")
+    bought = set()
+    if os.path.exists(log_path):
+        try:
+            with open(log_path) as f:
+                entries = json.load(f)
+            for e in entries:
+                if e.get("action") == "BUY" and not e.get("dry_run", True):
+                    bought.add(e["symbol"])
+        except Exception:
+            pass
+    return bought
+
+
+def _get_today_buys_from_robinhood() -> set[str]:
+    """Fetch today's buy orders from Robinhood — catches manually placed orders too."""
+    try:
+        import robin_stocks.robinhood as rh
+        today = _today_et()
+        orders = rh.orders.get_all_stock_orders() or []
+        bought = set()
+        for o in orders:
+            created = (o.get("created_at") or "")[:10]
+            side = o.get("side", "")
+            state = o.get("state", "")
+            if created == today and side == "buy" and state in ("filled", "partially_filled", "confirmed", "queued"):
+                sym = rh.get_symbol_by_url(o.get("instrument") or "")
+                if sym:
+                    bought.add(sym)
+        return bought
+    except Exception:
+        return set()
+
+
+def _pdt_protected_today() -> set[str]:
+    """Combined set of symbols bought today — selling any is a day trade."""
+    return _get_today_buys_from_log() | _get_today_buys_from_robinhood()
+
+
+# ── Sell logic ────────────────────────────────────────────────────────────────
+
+def check_and_sell(cfg: dict, dry_run: bool = True) -> list[dict]:
+    """
+    Check every open position for an exit signal.
+    PDT PROTECTION: Any symbol bought today is hard-blocked from selling.
+    """
+    tcfg = cfg.get("trading", {})
+    profit_target = tcfg.get("profit_target_pct", 0.12)
+    stop_loss     = tcfg.get("stop_loss_pct", 0.07)
+    use_llm_news  = tcfg.get("llm_news_sentiment", False)
+
+    allocation = _load_latest_allocation()
+    recommended = set(allocation.get("weights", {}).keys()) if allocation else set()
+
+    bought_today = _pdt_protected_today()
+    if bought_today:
+        print(f"  [PDT] Bought today (will NOT sell): {', '.join(sorted(bought_today))}")
+
+    positions = get_positions()
+    actions = []
+
+    for pos in positions:
+        sym = pos["symbol"]
+        pnl = pos["pnl_pct"]
+        qty = pos["quantity"]
+
+        # ── PDT hard block ────────────────────────────────────────────────────
+        if sym in bought_today:
+            print(f"  [PDT BLOCK] {sym}: bought today — skipping sell to avoid day trade")
+            tg.alert_pdt_block(sym, pnl)
+            continue
+
+        reason = None
+        if pnl >= profit_target:
+            reason = f"profit target reached ({pnl:+.1%} ≥ {profit_target:.0%})"
+        elif pnl <= -stop_loss:
+            reason = f"stop-loss triggered ({pnl:+.1%} ≤ -{stop_loss:.0%})"
+        elif sym not in recommended and allocation is not None:
+            news = get_news_sentiment(sym)
+            score = llm_sentiment(cfg, sym, news["articles"]) if (use_llm_news and news["articles"]) else news["score"]
+            if score < 0.25:
+                reason = (
+                    f"dropped from AstraQuant model "
+                    f"(news {score:+.2f} / {news['sentiment']})"
+                )
+
+        if reason:
+            tag = "[DRY-RUN SELL]" if dry_run else "[SELL]"
+            print(f"  {tag} {sym:6s}  pnl={pnl:+.1%}  qty={qty:.4f}  → {reason}")
+            order = sell_position(sym, qty, dry_run=dry_run)
+            tg.alert_sell(sym, pnl, qty, reason, dry_run=dry_run)
+            entry = _log_trade("SELL", sym, {
+                "reason": reason,
+                "quantity": qty,
+                "pnl_pct": round(pnl, 4),
+                "avg_cost": pos["avg_cost"],
+                "current_price": pos["current_price"],
+                "order": order,
+                "dry_run": dry_run,
+            })
+            actions.append(entry)
+
+    if not actions:
+        print("  No sell signals.")
+    return actions
+
+
+# ── Buy logic ─────────────────────────────────────────────────────────────────
+
+def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
+    """
+    For each AstraQuant-recommended ticker not already held:
+      1. Check news sentiment (skip if too negative)
+      2. Size position by target weight × total equity (capped at max_position_dollars)
+      3. Place fractional market buy
+    """
+    tcfg = cfg.get("trading", {})
+    min_news_score  = tcfg.get("min_news_score", -0.10)
+    max_pos_dollars = tcfg.get("max_position_dollars", 500.0)
+    min_pos_dollars = tcfg.get("min_position_dollars", 25.0)
+    use_llm_news    = tcfg.get("llm_news_sentiment", False)
+
+    allocation = _load_latest_allocation()
+    if not allocation:
+        print("  [BUY] No allocation — run python main.py first.")
+        return []
+
+    if not allocation.get("risk_gate", {}).get("pass", False):
+        reasons = allocation.get("risk_gate", {}).get("fail_reasons", [])
+        print("  [BUY] Risk gate FAILED — skipping all buys.")
+        tg.alert_risk_gate_fail(reasons)
+        return []
+
+    from app.broker.robinhood import get_account_balances
+    balances = get_account_balances()
+    buying_power  = balances["cash"]
+    total_capital = balances["equity"]
+    if total_capital <= 0:
+        total_capital = buying_power
+
+    held = {p["symbol"] for p in get_positions()}
+    target_weights: dict[str, float] = allocation.get("weights", {})
+    actions = []
+
+    print(f"  Cash: ${buying_power:,.2f}  |  Total equity: ${total_capital:,.2f}")
+
+    for sym, weight in sorted(target_weights.items(), key=lambda x: -x[1]):
+        if sym in held:
+            print(f"  [SKIP] {sym}: already held")
+            continue
+
+        news = get_news_sentiment(sym)
+        score = llm_sentiment(cfg, sym, news["articles"]) if (use_llm_news and news["articles"]) else news["score"]
+        if score < min_news_score:
+            print(f"  [SKIP] {sym}: news too negative (score={score:+.2f}, '{news['sentiment']}')")
+            continue
+
+        dollars = min(total_capital * weight, max_pos_dollars)
+        if dollars < min_pos_dollars:
+            print(f"  [SKIP] {sym}: size ${dollars:.2f} below minimum ${min_pos_dollars:.2f}")
+            continue
+        if dollars > buying_power:
+            print(f"  [SKIP] {sym}: need ${dollars:.2f} but only ${buying_power:.2f} cash available")
+            break
+
+        tag = "[DRY-RUN BUY]" if dry_run else "[BUY]"
+        print(f"  {tag} {sym:6s}  ${dollars:.2f}  weight={weight:.2%}  news={score:+.2f} ({news['sentiment']})")
+
+        order = buy_fractional(sym, dollars, dry_run=dry_run)
+        buying_power -= dollars
+
+        tg.alert_buy(sym, dollars, weight, score, news["sentiment"], dry_run=dry_run)
+
+        entry = _log_trade("BUY", sym, {
+            "dollars": round(dollars, 2),
+            "target_weight": round(weight, 4),
+            "news_score": round(score, 3),
+            "news_sentiment": news["sentiment"],
+            "news_headlines": news["articles"][:2],
+            "order": order,
+            "dry_run": dry_run,
+        })
+        actions.append(entry)
+
+    if not actions:
+        print("  No buy signals (all positions already held or skipped).")
+    return actions
+
+
+# ── Full cycle ────────────────────────────────────────────────────────────────
+
+def run_trading_cycle(cfg: dict) -> dict:
+    """One complete trading cycle: check sells → check buys. PDT-safe."""
+    tcfg = cfg.get("trading", {})
+    dry_run = tcfg.get("paper_trading", True)
+    mode = "PAPER" if dry_run else "LIVE"
+
+    print(f"\n{'='*56}")
+    print(f"  AstraQuant Trading Cycle  |  {mode} MODE  |  {_utc_now()}")
+    print(f"{'='*56}")
+
+    print("\n── Checking exits (PDT-safe) ───────────────────────")
+    sells = check_and_sell(cfg, dry_run=dry_run)
+
+    print("\n── Checking entries ────────────────────────────────")
+    buys = check_and_buy(cfg, dry_run=dry_run)
+
+    # Send cycle summary to Telegram
+    from app.broker.robinhood import get_account_balances
+    bal = get_account_balances()
+    tg.alert_cycle_summary(len(sells), len(buys), bal["cash"], bal["equity"], mode)
+
+    summary = {
+        "timestamp_utc": _utc_now(),
+        "mode": mode,
+        "sells": len(sells),
+        "buys": len(buys),
+        "actions": sells + buys,
+    }
+    print(f"\n  Cycle complete: {len(sells)} sell(s), {len(buys)} buy(s)  [{mode}]")
+    return summary

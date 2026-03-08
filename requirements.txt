@@ -1,0 +1,17 @@
+pandas>=2.2.0
+numpy>=1.26.0
+PyYAML>=6.0.1
+yfinance>=0.2.40
+requests>=2.31.0
+lxml>=5.2.1
+beautifulsoup4>=4.12.3
+scipy>=1.12.0
+matplotlib>=3.8.0
+pyarrow>=14.0.0
+streamlit>=1.32.0
+plotly>=5.18.0
+ollama>=0.1.8
+# ── Trading / Robinhood ──────────────────────────────────────────────────────
+robin-stocks>=3.0.4       # Robinhood API client
+python-dotenv>=1.0.0      # Load .env credentials
+pytz>=2024.1              # Market-hours timezone checks

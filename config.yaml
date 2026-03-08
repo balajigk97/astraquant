@@ -1,0 +1,79 @@
+project:
+  name: "AstraQuant – Institutional Portfolio Intelligence"
+  base_currency: "USD"
+
+universe:
+  source: "local_csv"          # wikipedia | local_csv
+  local_csv_path: "data/watchlist.csv"   # full S&P500 + NASDAQ (4400+ tickers)
+  include_watchlist: false
+  watchlist_csv_path: "data/watchlist.csv"
+  max_tickers: 503             # S&P 500 for first run; set to 4500 for full NASDAQ
+
+data:
+  start_date: "2020-01-01"
+  end_date: null               # null = today
+  price_interval: "1d"
+  cache_dir: "data/cache"
+  refresh_cache: false
+  min_history_days: 252
+
+portfolio:
+  cash_buffer_min: 0.05
+  cash_buffer_target: 0.10
+  max_position_weight: 0.05    # 5% max per name
+  sector_cap: 0.25             # 25% max per sector
+  min_positions: 15
+  max_positions: 40
+
+signals:
+  momentum_lookback_days: 252
+  momentum_skip_days: 21
+  volatility_lookback_days: 63
+  value_weight: 0.30
+  momentum_weight: 0.50
+  quality_weight: 0.20
+
+risk:
+  max_portfolio_vol_annual: 0.50   # weighted-avg proxy; actual diversified portfolio vol is ~40-50% lower
+  max_single_name_vol_annual: 0.80
+  max_drawdown_lookback_days: 252
+  max_single_name_drawdown: 0.65   # S&P 500 stocks had 50%+ drawdowns in 2020/2022
+  correlation_cluster_threshold: 0.80
+  allow_unclassified_sector: true
+
+llm:
+  provider: "ollama"           # ollama | none
+  model: "llama3"              # any model pulled in Ollama
+  base_url: "http://localhost:11434"
+  enabled: true                # set false to skip LLM narratives
+  timeout: 120
+
+outputs:
+  reports_dir: "outputs/reports"
+  allocations_dir: "outputs/allocations"
+  logs_dir: "outputs/logs"
+  trades_dir: "outputs/trades"
+
+trading:
+  # ── Safety ──────────────────────────────────────────────────────────────────
+  paper_trading: true          # ⚠️  Set to false ONLY when ready for real orders
+  enabled: true
+
+  # ── PDT protection (Pattern Day Trader rule) ────────────────────────────────
+  # Accounts < $25,000 are restricted after 4 day trades in 5 business days.
+  # The agent NEVER sells a position bought on the same calendar day (hard block).
+
+  # ── Exit rules ──────────────────────────────────────────────────────────────
+  profit_target_pct: 0.12      # Sell when position is up 12% (range 10–15%)
+  stop_loss_pct: 0.07          # Sell when position is down 7%
+
+  # ── Entry rules ─────────────────────────────────────────────────────────────
+  min_news_score: -0.10        # Skip buy if news sentiment score < -0.10
+  llm_news_sentiment: false    # Use Ollama LLM to score news (needs llm.enabled: true)
+
+  # ── Position sizing ─────────────────────────────────────────────────────────
+  max_position_dollars: 500.0  # Cap any single buy at $500
+  min_position_dollars: 25.0   # Min buy size (Robinhood fractional minimum)
+
+  # ── Daemon schedule ─────────────────────────────────────────────────────────
+  check_interval_minutes: 30   # How often daemon checks (market hours only)
