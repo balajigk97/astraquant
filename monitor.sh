@@ -1,30 +1,43 @@
 #!/bin/bash
 # AstraQuant – External monitor launcher
-# Starts ngrok tunnel so you can access the dashboard from any browser/phone
-#
-# Your permanent dashboard URL (never changes):
-#   https://nonpersuadable-dylan-unsavorily.ngrok-free.dev
-#
-# Prerequisites:
-#   1. Install ngrok: brew install ngrok
-#   2. Run once: ngrok config add-authtoken <your_token>
+# Uses Cloudflare Tunnel — no account needed, no SSL issues, no interstitial
 #
 # Usage:
-#   ./monitor.sh            # start tunnel
+#   ./monitor.sh            # start everything (safe to re-run)
+#   ./monitor.sh --stop     # stop everything
+#   ./monitor.sh --url      # print the current public URL
 
 PORT=8501
-DOMAIN="nonpersuadable-dylan-unsavorily.ngrok-free.dev"
 DIR="$(cd "$(dirname "$0")" && pwd)"
+URL_FILE="/tmp/astraquant_url.txt"
 
-# Check ngrok is installed
-if ! command -v ngrok &>/dev/null; then
-    echo "❌  ngrok not found."
-    echo "   Install: brew install ngrok"
-    echo "   Auth:    ngrok config add-authtoken <your_token>"
+# ── --url flag ────────────────────────────────────────────────────────────────
+if [ "$1" == "--url" ]; then
+    if [ -f "$URL_FILE" ]; then
+        echo "AstraQuant dashboard: $(cat $URL_FILE)"
+    else
+        echo "Tunnel not running. Start with: ./monitor.sh"
+    fi
+    exit 0
+fi
+
+# ── --stop flag ───────────────────────────────────────────────────────────────
+if [ "$1" == "--stop" ]; then
+    echo "Stopping AstraQuant services..."
+    [ -f /tmp/streamlit.pid ] && kill "$(cat /tmp/streamlit.pid)" 2>/dev/null && rm /tmp/streamlit.pid && echo "  ✅ Streamlit stopped."
+    [ -f /tmp/cloudflared.pid ] && kill "$(cat /tmp/cloudflared.pid)" 2>/dev/null && rm /tmp/cloudflared.pid && echo "  ✅ Tunnel stopped."
+    rm -f "$URL_FILE"
+    exit 0
+fi
+
+# ── Check cloudflared is installed ───────────────────────────────────────────
+if ! command -v cloudflared &>/dev/null; then
+    echo "❌  cloudflared not found."
+    echo "   Install: brew install cloudflared"
     exit 1
 fi
 
-# Start Streamlit in background (persists after terminal closes)
+# ── Start Streamlit ───────────────────────────────────────────────────────────
 if lsof -i :$PORT -sTCP:LISTEN -t > /dev/null 2>&1; then
     echo "✅  Streamlit already running on port $PORT."
 else
@@ -35,39 +48,44 @@ else
         > /tmp/streamlit.log 2>&1 &
     echo $! > /tmp/streamlit.pid
     sleep 4
-    echo "✅  Streamlit started (PID $(cat /tmp/streamlit.pid))."
+    echo "✅  Streamlit started."
 fi
 
-# Start ngrok in background (persists after terminal closes)
-if pgrep -f "ngrok http --domain=$DOMAIN" > /dev/null 2>&1; then
-    echo "✅  ngrok tunnel already running."
+# ── Start Cloudflare Tunnel ───────────────────────────────────────────────────
+if pgrep -f "cloudflared tunnel" > /dev/null 2>&1; then
+    echo "✅  Tunnel already running."
+    PUBLIC_URL=$(cat "$URL_FILE" 2>/dev/null || echo "unknown — check /tmp/cloudflared.log")
 else
-    echo "▶  Starting ngrok tunnel..."
-    nohup ngrok http --domain=$DOMAIN $PORT \
-        > /tmp/ngrok.log 2>&1 &
-    echo $! > /tmp/ngrok.pid
-    sleep 3
-    echo "✅  ngrok started (PID $(cat /tmp/ngrok.pid))."
+    echo "▶  Starting Cloudflare tunnel..."
+    rm -f "$URL_FILE"
+    nohup cloudflared tunnel --url http://localhost:$PORT \
+        > /tmp/cloudflared.log 2>&1 &
+    echo $! > /tmp/cloudflared.pid
+
+    # Wait for URL to appear in log (up to 15 seconds)
+    for i in $(seq 1 15); do
+        PUBLIC_URL=$(grep -o 'https://[a-zA-Z0-9._-]*\.trycloudflare\.com' /tmp/cloudflared.log 2>/dev/null | tail -1)
+        [ -n "$PUBLIC_URL" ] && break
+        sleep 1
+    done
+
+    if [ -n "$PUBLIC_URL" ]; then
+        echo "$PUBLIC_URL" > "$URL_FILE"
+        echo "✅  Tunnel started."
+    else
+        PUBLIC_URL="Check /tmp/cloudflared.log for the URL"
+    fi
 fi
 
 echo ""
-echo "╔══════════════════════════════════════════════════════╗"
-echo "║  AstraQuant – External Access                        ║"
-echo "║                                                      ║"
-echo "║  https://nonpersuadable-dylan-unsavorily             ║"
-echo "║            .ngrok-free.dev                           ║"
-echo "║                                                      ║"
-echo "║  Both services run in the background.                ║"
-echo "║  Close this terminal — they will keep running.       ║"
-echo "║                                                      ║"
-echo "║  To stop:  ./monitor.sh --stop                       ║"
-echo "╚══════════════════════════════════════════════════════╝"
+echo "╔══════════════════════════════════════════════════════════════╗"
+echo "║  AstraQuant – External Access                                ║"
+echo "║                                                              ║"
+printf  "║  %-62s║\n" "  $PUBLIC_URL"
+echo "║                                                              ║"
+echo "║  Both services run in background — close terminal safely.   ║"
+echo "║                                                              ║"
+echo "║  Next time, get URL with:  ./monitor.sh --url               ║"
+echo "║  To stop:                  ./monitor.sh --stop              ║"
+echo "╚══════════════════════════════════════════════════════════════╝"
 echo ""
-
-# Handle --stop flag
-if [ "$1" == "--stop" ]; then
-    echo "Stopping Streamlit and ngrok..."
-    [ -f /tmp/streamlit.pid ] && kill "$(cat /tmp/streamlit.pid)" 2>/dev/null && rm /tmp/streamlit.pid && echo "✅  Streamlit stopped."
-    [ -f /tmp/ngrok.pid ]     && kill "$(cat /tmp/ngrok.pid)"     2>/dev/null && rm /tmp/ngrok.pid     && echo "✅  ngrok stopped."
-    exit 0
-fi
