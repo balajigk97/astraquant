@@ -37,6 +37,7 @@ from app.utils import load_config
 from app.broker import robinhood as rh_client
 from app.broker.trader import run_trading_cycle
 from app.notify import telegram as tg
+from app.notify.daily_brief import send_daily_brief
 
 
 BANNER = """
@@ -48,7 +49,9 @@ BANNER = """
 
 _OPEN_H,  _OPEN_M  = 9,  35   # 9:35 AM ET (skip first 5 min of open)
 _CLOSE_H, _CLOSE_M = 15, 30   # 3:30 PM ET (stop 30 min before close)
-_market_was_open = False       # track open/close transitions for alerts
+_BRIEF_H, _BRIEF_M = 9,   0   # 9:00 AM ET — daily brief sent before open
+_market_was_open  = False      # track open/close transitions for alerts
+_brief_sent_today: str = ""    # track date of last brief to avoid duplicates
 
 
 def is_market_open() -> bool:
@@ -157,7 +160,18 @@ def main():
 
         try:
             while True:
+                global _brief_sent_today
                 open_now = is_market_open()
+                now_et = datetime.now(EASTERN) if EASTERN else datetime.now()
+                today_str = now_et.strftime("%Y-%m-%d")
+
+                # Daily brief at 9:00 AM ET (once per day, weekdays only)
+                if (EASTERN and now_et.weekday() < 5
+                        and now_et.hour == _BRIEF_H and now_et.minute < _BRIEF_M + interval_min
+                        and _brief_sent_today != today_str):
+                    print("[DAEMON] Sending daily top-10 brief via Telegram …")
+                    send_daily_brief()
+                    _brief_sent_today = today_str
 
                 # Market-open transition alert
                 if open_now and not _market_was_open:
@@ -171,8 +185,7 @@ def main():
                 else:
                     _market_was_open = False
                     tz_label = "ET" if EASTERN else "local"
-                    now_str = (datetime.now(EASTERN).strftime("%H:%M")
-                               if EASTERN else datetime.now().strftime("%H:%M"))
+                    now_str = now_et.strftime("%H:%M")
                     print(f"[DAEMON] Market closed ({now_str} {tz_label}) — sleeping {interval_min} min …")
 
                 time.sleep(interval_min * 60)
