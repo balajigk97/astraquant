@@ -1,10 +1,28 @@
 """
 Daily morning briefing — top 10 AstraQuant picks sent via Telegram.
 Called automatically by trader.py at 9:00 AM ET every market day.
+Uses TELEGRAM_BRIEF_TOKEN + TELEGRAM_BRIEF_CHAT_ID if set, otherwise falls back
+to the main TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID.
 """
-import os, json, glob
+import os, json, glob, requests
 from pathlib import Path
 from app.notify import telegram as tg
+
+
+def _brief_send(text: str):
+    """Send via the dedicated brief bot, falling back to the main bot."""
+    token   = os.getenv("TELEGRAM_BRIEF_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN", "")
+    chat_id = os.getenv("TELEGRAM_BRIEF_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID", "")
+    if not token or not chat_id:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+            timeout=10,
+        )
+    except Exception:
+        pass
 
 
 def _latest_alloc():
@@ -19,14 +37,13 @@ def _latest_alloc():
 def send_daily_brief():
     alloc = _latest_alloc()
     if not alloc:
-        tg.send("⚠️ <b>AstraQuant Daily Brief</b>\nNo allocation data found. Run <code>python main.py --no-llm</code> to generate picks.")
+        _brief_send("⚠️ <b>AstraQuant Daily Brief</b>\nNo allocation data found. Run <code>python main.py --no-llm</code> to generate picks.")
         return
 
     weights = alloc.get("weights", {})
-    meta = alloc.get("position_meta", {})
+    meta    = alloc.get("position_meta", {})
     created = alloc.get("created_utc", "")[:10]
 
-    # Sort by alpha_score if available, else by weight
     def sort_key(item):
         sym, w = item
         m = meta.get(sym, {})
@@ -34,30 +51,39 @@ def send_daily_brief():
 
     top10 = sorted(weights.items(), key=sort_key, reverse=True)[:10]
 
-    lines = [f"📊 <b>AstraQuant Top 10 — {created}</b>\n"]
+    lines = [f"📊 <b>AstraQuant Top 10 Picks — {created}</b>\n"]
     for i, (sym, w) in enumerate(top10, 1):
-        m = meta.get(sym, {})
+        m       = meta.get(sym, {})
         score   = m.get("alpha_score")
         conv    = m.get("conviction")
         vol     = m.get("vol_ann")
+        max_dd  = m.get("max_dd")
         sector  = m.get("sector") or "—"
 
-        score_str = f"{score:.2f}" if score is not None else "—"
-        conv_str  = f"{conv:.1f}/5" if conv is not None else "—"
-        vol_str   = f"{vol:.0%}" if vol is not None else "—"
+        score_str  = f"{score:.2f}" if score is not None else "—"
+        conv_str   = f"{conv:.1f}/5" if conv is not None else "—"
+        vol_str    = f"{vol:.0%}" if vol is not None else "—"
+        dd_str     = f"{max_dd:.0%}" if max_dd is not None else "—"
+
+        # Simple conviction label
+        if conv is not None:
+            label = "🟢 Strong" if conv >= 4 else ("🟡 Moderate" if conv >= 3 else "🔴 Weak")
+        else:
+            label = ""
 
         lines.append(
-            f"{i}. <b>{sym}</b>  {w:.0%} weight\n"
-            f"   Score: {score_str}  |  Conviction: {conv_str}  |  Vol: {vol_str}\n"
-            f"   Sector: {sector}"
+            f"{i}. <b>{sym}</b> — {w:.0%} of portfolio  {label}\n"
+            f"   Alpha Score: {score_str}  |  Volatility: {vol_str}  |  Max Drawdown: {dd_str}\n"
+            f"   Sector: {sector}\n"
         )
 
     risk_gate = alloc.get("risk_gate", {})
     if isinstance(risk_gate, dict) and not risk_gate.get("passed", True):
-        lines.append("\n⚠️ Risk gate FAILED — no new buys today")
+        lines.append("⚠️ <b>Risk gate FAILED</b> — no new buys today")
     else:
-        lines.append("\n✅ Risk gate passed — buys enabled")
+        lines.append("✅ <b>Risk gate passed</b> — buys enabled at market open")
 
-    lines.append("\n💡 Sell targets: +12% profit | -7% stop-loss")
+    lines.append("\n📈 Profit target: +12%  |  🛑 Stop-loss: -7%")
+    lines.append("⏰ Trader checks every 30 min from 9:35 AM ET")
 
-    tg.send("\n".join(lines))
+    _brief_send("\n".join(lines))
