@@ -22,6 +22,7 @@ import argparse
 import os
 import sys
 import time
+import threading
 from datetime import datetime
 
 try:
@@ -38,6 +39,7 @@ from app.broker import robinhood as rh_client
 from app.broker.trader import run_trading_cycle
 from app.notify import telegram as tg
 from app.notify.daily_brief import send_daily_brief
+from app.notify.news_monitor import run_news_monitor_loop
 
 
 BANNER = """
@@ -150,6 +152,13 @@ def main():
             print("⚠️   Market is currently closed — running cycle anyway (--once mode).\n")
         run_trading_cycle(cfg)
     else:
+        # Start real-time news monitor in background thread
+        news_thread = threading.Thread(
+            target=run_news_monitor_loop, args=(15,), daemon=True, name="news-monitor"
+        )
+        news_thread.start()
+        print("[NEWS] Real-time news monitor started (every 15 min).")
+
         # Notify Telegram that daemon started
         tg.alert_daemon_started(mode, interval_min)
         if not tg.enabled():
