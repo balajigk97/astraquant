@@ -49,11 +49,13 @@ BANNER = """
 ╚══════════════════════════════════════════════════════════╝
 """
 
-_OPEN_H,  _OPEN_M  = 9,  35   # 9:35 AM ET (skip first 5 min of open)
-_CLOSE_H, _CLOSE_M = 15, 30   # 3:30 PM ET (stop 30 min before close)
-_BRIEF_H, _BRIEF_M = 9,   0   # 9:00 AM ET — daily brief sent before open
-_market_was_open  = False      # track open/close transitions for alerts
-_brief_sent_today: str = ""    # track date of last brief to avoid duplicates
+_OPEN_H,  _OPEN_M   = 9,  35   # 9:35 AM ET (skip first 5 min of open)
+_CLOSE_H, _CLOSE_M  = 15, 30   # 3:30 PM ET (stop 30 min before close)
+_REGEN_H, _REGEN_M  = 8,  30   # 8:30 AM ET — regenerate fresh picks
+_BRIEF_H, _BRIEF_M  = 9,   0   # 9:00 AM ET — daily brief sent before open
+_market_was_open   = False      # track open/close transitions for alerts
+_brief_sent_today: str = ""     # track date of last brief to avoid duplicates
+_regen_done_today: str = ""     # track date of last model regen to avoid duplicates
 
 
 def is_market_open() -> bool:
@@ -169,10 +171,27 @@ def main():
 
         try:
             while True:
-                global _brief_sent_today
+                global _brief_sent_today, _regen_done_today
                 open_now = is_market_open()
                 now_et = datetime.now(EASTERN) if EASTERN else datetime.now()
                 today_str = now_et.strftime("%Y-%m-%d")
+
+                # Regenerate picks at 8:30 AM ET (once per day, weekdays only)
+                if (EASTERN and now_et.weekday() < 5
+                        and now_et.hour == _REGEN_H and now_et.minute < _REGEN_M + interval_min
+                        and _regen_done_today != today_str):
+                    print("[DAEMON] Regenerating AstraQuant picks for today …")
+                    try:
+                        import subprocess
+                        subprocess.run(
+                            [sys.executable, "main.py", "--no-llm"],
+                            cwd=os.path.dirname(os.path.abspath(__file__)),
+                            timeout=300,
+                        )
+                        _regen_done_today = today_str
+                        print("[DAEMON] Picks regenerated successfully.")
+                    except Exception as e:
+                        print(f"[DAEMON] Pick regen failed: {e}")
 
                 # Daily brief at 9:00 AM ET (once per day, weekdays only)
                 if (EASTERN and now_et.weekday() < 5
