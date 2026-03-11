@@ -1,24 +1,25 @@
 """
-AstraQuant – Streamlit Dashboard
-Run: streamlit run ui.py
+AstraQuant – Multi-user Streamlit Dashboard
 """
 from __future__ import annotations
 
-import glob
-import json
-import os
-
+import glob, json, os, subprocess, sys
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from dotenv import load_dotenv
 
-# ── Config ─────────────────────────────────────────────────────────────────────
-ALLOC_DIR  = "outputs/allocations"
-REPORT_DIR = "outputs/reports"
-LOG_DIR    = "outputs/logs"
-TRADE_DIR  = "outputs/trades"
+load_dotenv()
 
+from app.auth.db import (
+    authenticate, create_user, get_settings, save_settings,
+    save_broker_creds, load_broker_creds, list_connected_brokers,
+    delete_broker_creds,
+)
+from app.broker.registry import BROKERS, get_broker_instance
+
+# ── Page config ────────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="AstraQuant",
     page_icon="📊",
@@ -26,9 +27,79 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+ALLOC_DIR  = "outputs/allocations"
+REPORT_DIR = "outputs/reports"
+LOG_DIR    = "outputs/logs"
+TRADE_DIR  = "outputs/trades"
+
+# ── Session helpers ────────────────────────────────────────────────────────────
+
+def is_logged_in() -> bool:
+    return bool(st.session_state.get("user_id"))
+
+
+def current_user() -> dict:
+    return st.session_state.get("user", {})
+
+
+def do_logout():
+    for k in ["user_id", "user", "page_after_login"]:
+        st.session_state.pop(k, None)
+    st.rerun()
+
+
+# ── Auth pages ─────────────────────────────────────────────────────────────────
+
+def page_login():
+    st.markdown(
+        "<h1 style='text-align:center;'>📊 AstraQuant</h1>"
+        "<p style='text-align:center; color:#888;'>Institutional Portfolio Intelligence</p>",
+        unsafe_allow_html=True,
+    )
+    st.markdown("---")
+
+    tab_login, tab_register = st.tabs(["Sign In", "Create Account"])
+
+    with tab_login:
+        with st.form("login_form"):
+            email    = st.text_input("Email")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign In", use_container_width=True, type="primary")
+        if submitted:
+            user = authenticate(email, password)
+            if user:
+                st.session_state["user_id"] = user["id"]
+                st.session_state["user"]    = user
+                st.rerun()
+            else:
+                st.error("Invalid email or password.")
+
+    with tab_register:
+        with st.form("register_form"):
+            name      = st.text_input("Full Name")
+            email_r   = st.text_input("Email", key="reg_email")
+            pw1       = st.text_input("Password", type="password", key="reg_pw1")
+            pw2       = st.text_input("Confirm Password", type="password", key="reg_pw2")
+            submitted_r = st.form_submit_button("Create Account", use_container_width=True, type="primary")
+        if submitted_r:
+            if not name or not email_r or not pw1:
+                st.error("All fields are required.")
+            elif pw1 != pw2:
+                st.error("Passwords do not match.")
+            elif len(pw1) < 8:
+                st.error("Password must be at least 8 characters.")
+            else:
+                uid = create_user(email_r, name, pw1)
+                if uid:
+                    st.success("Account created! Please sign in.")
+                else:
+                    st.error("Email already registered.")
+
+
+# ── Data loaders ───────────────────────────────────────────────────────────────
 
 @st.cache_data(ttl=60)
-def load_latest_alloc() -> dict | None:
+def load_latest_alloc():
     files = sorted(glob.glob(os.path.join(ALLOC_DIR, "alloc_*.json")), reverse=True)
     if not files:
         return None
@@ -37,7 +108,7 @@ def load_latest_alloc() -> dict | None:
 
 
 @st.cache_data(ttl=60)
-def load_all_runs() -> list[dict]:
+def load_all_runs():
     files = sorted(glob.glob(os.path.join(LOG_DIR, "run_*.json")), reverse=True)
     runs = []
     for fp in files[:20]:
@@ -50,69 +121,79 @@ def load_all_runs() -> list[dict]:
 
 
 @st.cache_data(ttl=30)
-def load_trade_log() -> list[dict]:
-    """Load all trade log entries across all daily files (most recent first)."""
+def load_trade_log():
     files = sorted(glob.glob(os.path.join(TRADE_DIR, "trades_*.json")), reverse=True)
     trades = []
-    for fp in files[:7]:   # last 7 days
+    for fp in files[:7]:
         try:
             with open(fp) as f:
                 trades.extend(json.load(f))
         except Exception:
             pass
-    return list(reversed(trades))  # oldest-first → newest-first
+    return list(reversed(trades))
 
 
 # ── Sidebar ────────────────────────────────────────────────────────────────────
-st.sidebar.image("https://via.placeholder.com/250x60/1a1a2e/00d4ff?text=AstraQuant", use_container_width=True)
-st.sidebar.markdown("### Institutional Portfolio Intelligence")
-st.sidebar.markdown("---")
-page = st.sidebar.radio(
-    "Navigate",
-    ["📊 Portfolio", "📈 Live Positions", "📋 Runs History", "⚙️ Run Agent", "ℹ️ About"],
-)
 
-# ── Portfolio Page ─────────────────────────────────────────────────────────────
-if page == "📊 Portfolio":
+def render_sidebar():
+    st.sidebar.markdown(
+        "<h2 style='color:#00d4ff;'>📊 AstraQuant</h2>", unsafe_allow_html=True
+    )
+    user = current_user()
+    st.sidebar.markdown(f"👤 **{user.get('name', 'User')}**")
+    st.sidebar.markdown(f"<small>{user.get('email','')}</small>", unsafe_allow_html=True)
+    st.sidebar.markdown("---")
+
+    page = st.sidebar.radio(
+        "Navigate",
+        ["📊 Portfolio", "📈 Live Positions", "📋 Runs History",
+         "⚙️ Run Agent", "🔗 Broker Settings", "👤 Account", "ℹ️ About"],
+    )
+    st.sidebar.markdown("---")
+    if st.sidebar.button("Sign Out", use_container_width=True):
+        do_logout()
+    return page
+
+
+# ── Portfolio page ─────────────────────────────────────────────────────────────
+
+def page_portfolio():
     st.title("📊 Portfolio Overview")
-
     data = load_latest_alloc()
     if data is None:
         st.warning("No allocation found. Run `python main.py` first.")
-        st.stop()
+        return
 
     rg = data.get("risk_gate", {})
     gate_ok = rg.get("pass", False)
-
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Positions", data.get("selected_count", 0))
+    col1.metric("Positions",   data.get("selected_count", 0))
     col2.metric("Cash Buffer", f"{data.get('cash_weight', 0):.2%}")
-    col3.metric("Universe", data.get("universe_count", 0))
-    col4.metric("Risk Gate", "✅ PASS" if gate_ok else "❌ FAIL")
+    col3.metric("Universe",    data.get("universe_count", 0))
+    col4.metric("Risk Gate",   "✅ PASS" if gate_ok else "❌ FAIL")
 
     if not gate_ok:
-        st.error("**Risk Gate Failed** – Do not execute trades until resolved.")
+        st.error("**Risk Gate Failed** — do not execute trades until resolved.")
         for r in rg.get("fail_reasons", []):
             st.error(f"• {r}")
 
     st.markdown("---")
-
     weights = data.get("weights", {})
-    meta = data.get("position_meta", {})
+    meta    = data.get("position_meta", {})
 
     st.subheader("Allocations")
     rows = []
     for tk, w in weights.items():
         m = meta.get(tk, {})
         rows.append({
-            "Ticker": tk,
-            "Sector": m.get("sector") or "—",
-            "Weight": f"{w:.2%}",
+            "Ticker":     tk,
+            "Sector":     m.get("sector") or "—",
+            "Weight":     f"{w:.2%}",
             "Conviction": f"{m.get('conviction', '—')}/10",
             "AlphaScore": round(m.get("alpha_score", 0), 3),
-            "Vol (ann)": f"{m.get('vol_ann', 0):.2%}",
-            "Max DD": f"{m.get('max_dd', 0):.2%}",
-            "P/E": m.get("pe") or "—",
+            "Vol (ann)":  f"{m.get('vol_ann', 0):.2%}",
+            "Max DD":     f"{m.get('max_dd', 0):.2%}",
+            "P/E":        m.get("pe") or "—",
         })
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
@@ -132,210 +213,295 @@ if page == "📊 Portfolio":
         sec = rg.get("sector_exposure", {})
         if sec:
             fig2 = px.bar(
-                x=list(sec.values()),
-                y=list(sec.keys()),
-                orientation="h",
+                x=list(sec.values()), y=list(sec.keys()), orientation="h",
                 labels={"x": "Weight", "y": "Sector"},
-                color=list(sec.values()),
-                color_continuous_scale="Blues",
+                color=list(sec.values()), color_continuous_scale="Blues",
             )
             fig2.update_layout(margin=dict(t=10, b=10, l=10, r=10), showlegend=False)
             st.plotly_chart(fig2, use_container_width=True)
 
-    if rg.get("warnings"):
-        with st.expander("⚠️ Risk Warnings"):
-            for w in rg["warnings"]:
-                st.warning(w)
 
-# ── Live Positions Page ─────────────────────────────────────────────────────────
-elif page == "📈 Live Positions":
-    st.title("📈 Live Robinhood Positions")
+# ── Live Positions page ────────────────────────────────────────────────────────
 
-    st.info(
-        "This page shows your live Robinhood portfolio vs. AstraQuant's latest recommendations. "
-        "To start the auto-trader run: `python trader.py` (paper) or `python trader.py --live` (real orders)."
-    )
+def page_live_positions():
+    st.title("📈 Live Positions")
+    uid = st.session_state["user_id"]
+    connected = list_connected_brokers(uid)
 
-    # Load latest allocation for comparison
+    if not connected:
+        st.info("No broker connected yet. Go to **🔗 Broker Settings** to connect your account.")
+        return
+
+    broker_key = connected[0]
+    broker_info = BROKERS.get(broker_key, {})
+    st.markdown(f"**Broker:** {broker_info.get('logo','')} {broker_info.get('label', broker_key)}")
+
+    creds  = load_broker_creds(uid, broker_key)
+    broker = get_broker_instance(broker_key)
+    if not broker:
+        st.error("Broker not yet supported for live data.")
+        return
+
+    with st.spinner("Connecting to broker…"):
+        ok = broker.login(creds)
+    if not ok:
+        st.error("Could not connect to broker. Check your credentials in Broker Settings.")
+        return
+
+    bal = broker.get_account_balances()
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Cash",          f"${bal['cash']:,.2f}")
+    c2.metric("Portfolio Value", f"${bal['market_value']:,.2f}")
+    c3.metric("Total Equity",    f"${bal['equity']:,.2f}")
+
+    positions = broker.get_positions()
     allocation = load_latest_alloc()
-    recommended = set(allocation.get("weights", {}).keys()) if allocation else set()
+    recommended   = set(allocation.get("weights", {}).keys()) if allocation else set()
     target_weights = allocation.get("weights", {}) if allocation else {}
 
-    # ── Live positions from Robinhood (if robin-stocks is available) ────────────
-    st.subheader("Current Robinhood Holdings")
-    try:
-        from dotenv import load_dotenv
-        load_dotenv()
-        import robin_stocks.robinhood as rh_lib
+    if not positions:
+        st.info("No open positions.")
+    else:
+        rows = []
+        for p in positions:
+            sym = p["symbol"]
+            rows.append({
+                "Symbol":        sym,
+                "Qty":           round(p["quantity"], 4),
+                "Avg Cost":      f"${p['avg_cost']:.2f}",
+                "Current Price": f"${p['current_price']:.2f}",
+                "Market Value":  f"${p['market_value']:,.2f}",
+                "P&L":           f"{p['pnl_pct']:+.1%}",
+                "Target Weight": f"{target_weights.get(sym,0):.2%}" if sym in target_weights else "—",
+                "Signal":        "✅ Hold" if sym in recommended else "🔴 Exit",
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-        username = os.getenv("ROBINHOOD_USERNAME", "")
-        password = os.getenv("ROBINHOOD_PASSWORD", "")
-
-        if not username or not password:
-            st.warning(
-                "Robinhood credentials not found.\n\n"
-                "1. Copy `.env.example` → `.env`\n"
-                "2. Fill in your `ROBINHOOD_USERNAME` and `ROBINHOOD_PASSWORD`\n"
-                "3. Restart the dashboard"
-            )
-        else:
-            from app.broker.robinhood import get_positions, get_buying_power, get_portfolio_value
-
-            # Try silent login (uses cached session token if available)
-            try:
-                rh_lib.login(username=username, password=password,
-                              expiresIn=86400 * 7, store_session=True)
-            except Exception:
-                pass
-
-            buying_power = get_buying_power()
-            portfolio_value = get_portfolio_value()
-
-            kc1, kc2, kc3 = st.columns(3)
-            kc1.metric("Buying Power",    f"${buying_power:,.2f}")
-            kc2.metric("Portfolio Value", f"${portfolio_value:,.2f}")
-            kc3.metric("Total Capital",   f"${buying_power + portfolio_value:,.2f}")
-
-            positions = get_positions()
-
-            if not positions:
-                st.info("No open positions in your Robinhood account.")
-            else:
-                rows = []
-                for p in positions:
-                    sym = p["symbol"]
-                    pnl = p["pnl_pct"]
-                    tw  = target_weights.get(sym, 0.0)
-                    signal = "✅ Hold" if sym in recommended else "🔴 Exit (dropped)"
-                    rows.append({
-                        "Symbol":         sym,
-                        "Qty":            round(p["quantity"], 4),
-                        "Avg Cost":       f"${p['avg_cost']:.2f}",
-                        "Current Price":  f"${p['current_price']:.2f}",
-                        "Market Value":   f"${p['market_value']:,.2f}",
-                        "P&L":            f"{pnl:+.1%}",
-                        "Target Weight":  f"{tw:.2%}" if tw else "—",
-                        "Signal":         signal,
-                    })
-
-                df = pd.DataFrame(rows)
-                st.dataframe(df, use_container_width=True, hide_index=True)
-
-                # P&L bar chart
-                st.subheader("P&L by Position")
-                pnls = [p["pnl_pct"] * 100 for p in positions]
-                syms = [p["symbol"] for p in positions]
-                colors = ["green" if v >= 0 else "red" for v in pnls]
-                fig = go.Figure(go.Bar(x=syms, y=pnls, marker_color=colors))
-                fig.update_layout(
-                    yaxis_title="P&L (%)",
-                    xaxis_title="Symbol",
-                    margin=dict(t=10, b=10),
-                    shapes=[
-                        dict(type="line", x0=-0.5, x1=len(syms) - 0.5,
-                             y0=12, y1=12, line=dict(color="gold", dash="dash", width=1.5)),
-                        dict(type="line", x0=-0.5, x1=len(syms) - 0.5,
-                             y0=-7, y1=-7, line=dict(color="red", dash="dash", width=1.5)),
-                    ],
-                    annotations=[
-                        dict(x=len(syms) - 1, y=12, text="Profit target (12%)",
-                             showarrow=False, font=dict(color="gold"), xanchor="right"),
-                        dict(x=len(syms) - 1, y=-7, text="Stop-loss (-7%)",
-                             showarrow=False, font=dict(color="red"), xanchor="right"),
-                    ],
-                )
-                st.plotly_chart(fig, use_container_width=True)
-
-    except ImportError:
-        st.warning(
-            "robin-stocks not installed. Run:\n```\npip install robin-stocks python-dotenv pytz\n```\n"
-            "Then restart the dashboard."
+        pnls = [p["pnl_pct"] * 100 for p in positions]
+        syms = [p["symbol"] for p in positions]
+        colors = ["green" if v >= 0 else "red" for v in pnls]
+        fig = go.Figure(go.Bar(x=syms, y=pnls, marker_color=colors))
+        fig.update_layout(
+            yaxis_title="P&L (%)", xaxis_title="Symbol",
+            margin=dict(t=10, b=10),
+            shapes=[
+                dict(type="line", x0=-0.5, x1=len(syms)-0.5, y0=12,  y1=12,
+                     line=dict(color="gold", dash="dash", width=1.5)),
+                dict(type="line", x0=-0.5, x1=len(syms)-0.5, y0=-7,  y1=-7,
+                     line=dict(color="red",  dash="dash", width=1.5)),
+            ],
         )
+        st.plotly_chart(fig, use_container_width=True)
 
-    # ── Trade log ──────────────────────────────────────────────────────────────
+    broker.logout()
+
     st.markdown("---")
     st.subheader("Trade Log (last 7 days)")
     trades = load_trade_log()
-    if not trades:
-        st.info("No trades logged yet. The trader daemon writes here when it runs.")
-    else:
+    if trades:
         rows = []
-        for t in reversed(trades):   # most recent first
+        for t in reversed(trades):
             order = t.get("order", {})
             rows.append({
-                "Time (UTC)":  t.get("timestamp_utc", "")[:19],
-                "Action":      t.get("action"),
-                "Symbol":      t.get("symbol"),
-                "Mode":        "PAPER" if t.get("dry_run") else "LIVE",
-                "P&L":         f"{t['pnl_pct']:+.1%}" if "pnl_pct" in t else "—",
-                "$":           f"${t['dollars']:.2f}" if "dollars" in t else "—",
-                "Reason":      t.get("reason") or t.get("news_sentiment", "—"),
-                "Order":       order.get("status", "—"),
+                "Time (UTC)": t.get("timestamp_utc","")[:19],
+                "Action":     t.get("action"),
+                "Symbol":     t.get("symbol"),
+                "Mode":       "PAPER" if t.get("dry_run") else "LIVE",
+                "P&L":        f"{t['pnl_pct']:+.1%}" if "pnl_pct" in t else "—",
+                "$":          f"${t['dollars']:.2f}" if "dollars" in t else "—",
+                "Reason":     t.get("reason") or "—",
             })
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-    # ── Trigger a trading cycle from UI ────────────────────────────────────────
-    st.markdown("---")
-    st.subheader("Manual Trading Cycle")
-    col_a, col_b = st.columns(2)
-    with col_a:
-        live_mode = st.checkbox("Enable LIVE trading (real orders)", value=False)
-    with col_b:
-        st.caption("Leave unchecked for paper/simulation mode.")
 
-    if st.button("▶️ Run One Trading Cycle", type="primary"):
-        import subprocess, sys
-        cmd = [sys.executable, "trader.py", "--once"]
-        if live_mode:
-            cmd.append("--live")
-        with st.spinner("Running trading cycle…"):
-            result = subprocess.run(cmd, capture_output=True, text=True, cwd=os.getcwd())
-        if result.returncode == 0:
-            st.success("Cycle complete!")
-            st.cache_data.clear()
-        else:
-            st.error("Cycle failed — check output below.")
-        with st.expander("Output"):
-            st.code(result.stdout + result.stderr)
+# ── Broker Settings page ───────────────────────────────────────────────────────
 
-# ── Runs History ───────────────────────────────────────────────────────────────
-elif page == "📋 Runs History":
+def page_broker_settings():
+    st.title("🔗 Broker Settings")
+    uid = st.session_state["user_id"]
+    connected = list_connected_brokers(uid)
+
+    st.subheader("Supported Brokers")
+    for bkey, binfo in BROKERS.items():
+        is_conn = bkey in connected
+        coming  = binfo["class"] is None
+
+        with st.expander(
+            f"{binfo['logo']} {binfo['label']}  {'✅ Connected' if is_conn else ('🔜 Coming Soon' if coming else '⬜ Not Connected')}",
+            expanded=is_conn,
+        ):
+            st.caption(binfo["notes"])
+
+            if coming:
+                st.info("Support for this broker is coming soon.")
+                continue
+
+            if is_conn:
+                st.success(f"✅ Your {binfo['label']} account is connected.")
+                col_a, col_b = st.columns(2)
+                with col_a:
+                    if st.button(f"Test Connection", key=f"test_{bkey}"):
+                        creds  = load_broker_creds(uid, bkey)
+                        broker = get_broker_instance(bkey)
+                        with st.spinner("Testing…"):
+                            ok = broker.login(creds) if broker else False
+                        if ok:
+                            bal = broker.get_account_balances()
+                            broker.logout()
+                            st.success(f"Connected! Equity: ${bal['equity']:,.2f}")
+                        else:
+                            st.error("Connection failed. Update credentials below.")
+                with col_b:
+                    if st.button(f"Disconnect", key=f"disc_{bkey}", type="secondary"):
+                        delete_broker_creds(uid, bkey)
+                        st.success("Disconnected.")
+                        st.rerun()
+                st.markdown("**Update credentials:**")
+
+            else:
+                st.markdown("**Enter your credentials to connect:**")
+
+            with st.form(f"broker_form_{bkey}"):
+                vals = {}
+                existing = load_broker_creds(uid, bkey) or {}
+                for field in binfo["fields"]:
+                    fkey  = field["key"]
+                    ftype = field["type"]
+                    if ftype == "password":
+                        v = st.text_input(
+                            field["label"], type="password",
+                            help=field.get("help"),
+                            placeholder="••••••••" if existing.get(fkey) else "",
+                            key=f"{bkey}_{fkey}",
+                        )
+                    elif ftype == "checkbox":
+                        v = st.checkbox(field["label"], value=existing.get(fkey, True),
+                                        help=field.get("help"), key=f"{bkey}_{fkey}")
+                    else:
+                        v = st.text_input(
+                            field["label"], value=existing.get(fkey, ""),
+                            help=field.get("help"), key=f"{bkey}_{fkey}",
+                        )
+                    vals[fkey] = v
+
+                save_btn = st.form_submit_button(
+                    "Connect" if not is_conn else "Update", type="primary", use_container_width=True
+                )
+
+            if save_btn:
+                # Merge with existing (don't overwrite password if left blank)
+                merged = dict(existing)
+                for field in binfo["fields"]:
+                    fk = field["key"]
+                    if vals[fk] != "" or field["type"] == "checkbox":
+                        merged[fk] = vals[fk]
+
+                broker = get_broker_instance(bkey)
+                with st.spinner("Verifying credentials…"):
+                    ok = broker.login(merged) if broker else False
+
+                if ok:
+                    bal = broker.get_account_balances()
+                    broker.logout()
+                    save_broker_creds(uid, bkey, merged)
+                    st.success(f"✅ Connected to {binfo['label']}! Equity: ${bal['equity']:,.2f}")
+                    st.rerun()
+                else:
+                    st.error("Could not connect. Please check your credentials.")
+
+
+# ── Account / Settings page ────────────────────────────────────────────────────
+
+def page_account():
+    st.title("👤 Account Settings")
+    uid = st.session_state["user_id"]
+    settings = get_settings(uid)
+
+    st.subheader("Trading Preferences")
+    with st.form("settings_form"):
+        col1, col2 = st.columns(2)
+        with col1:
+            profit_target = st.number_input(
+                "Profit Target (%)", min_value=1.0, max_value=100.0,
+                value=float(settings.get("profit_target", 0.12)) * 100, step=0.5,
+            )
+            stop_loss = st.number_input(
+                "Stop-Loss (%)", min_value=1.0, max_value=50.0,
+                value=float(settings.get("stop_loss", 0.07)) * 100, step=0.5,
+            )
+        with col2:
+            check_interval = st.number_input(
+                "Check Interval (minutes)", min_value=5, max_value=120,
+                value=int(settings.get("check_interval", 30)), step=5,
+            )
+            paper_trading = st.checkbox(
+                "Paper Trading (no real orders)",
+                value=bool(settings.get("paper_trading", 1)),
+            )
+
+        st.markdown("---")
+        st.subheader("Telegram Alerts")
+        tg_token = st.text_input("Bot Token", value=settings.get("telegram_token",""),
+                                 type="password", help="From @BotFather on Telegram")
+        tg_chat  = st.text_input("Chat ID",   value=settings.get("telegram_chat",""),
+                                 help="Your Telegram user/chat ID")
+
+        saved = st.form_submit_button("Save Settings", type="primary", use_container_width=True)
+
+    if saved:
+        save_settings(
+            uid,
+            profit_target  = profit_target / 100,
+            stop_loss      = stop_loss / 100,
+            check_interval = check_interval,
+            paper_trading  = int(paper_trading),
+            telegram_token = tg_token,
+            telegram_chat  = tg_chat,
+        )
+        st.success("Settings saved!")
+
+
+# ── Runs History page ──────────────────────────────────────────────────────────
+
+def page_runs_history():
     st.title("📋 Runs History")
     runs = load_all_runs()
     if not runs:
-        st.info("No runs yet. Execute `python main.py` to generate data.")
-    else:
-        rows = []
-        for r in runs:
-            rows.append({
-                "Run ID":       r.get("run_id"),
-                "Created (UTC)": r.get("created_utc", "")[:19],
-                "Positions":    r.get("positions"),
-                "Cash":         f"{r.get('cash_weight', 0):.2%}",
-                "Risk Gate":    "✅" if r.get("risk_pass") else "❌",
-            })
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.info("No runs yet. Click **⚙️ Run Agent** to generate data.")
+        return
 
+    rows = []
+    for r in runs:
+        rows.append({
+            "Run ID":        r.get("run_id"),
+            "Created (UTC)": r.get("created_utc","")[:19],
+            "Positions":     r.get("positions"),
+            "Cash":          f"{r.get('cash_weight',0):.2%}",
+            "Risk Gate":     "✅" if r.get("risk_pass") else "❌",
+        })
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    reports = sorted(glob.glob(os.path.join(REPORT_DIR, "report_*.md")), reverse=True)
+    if reports:
         st.subheader("Latest Report")
-        reports = sorted(glob.glob(os.path.join(REPORT_DIR, "report_*.md")), reverse=True)
-        if reports:
-            with open(reports[0]) as f:
-                st.markdown(f.read())
+        with open(reports[0]) as f:
+            st.markdown(f.read())
 
-# ── Run Agent ──────────────────────────────────────────────────────────────────
-elif page == "⚙️ Run Agent":
+
+# ── Run Agent page ─────────────────────────────────────────────────────────────
+
+def page_run_agent():
     st.title("⚙️ Run Agent")
-    st.info("Trigger a new portfolio analysis run from the UI.")
+    st.info("Trigger a fresh AstraQuant portfolio analysis.")
 
     col1, col2 = st.columns(2)
     with col1:
-        refresh = st.checkbox("Force cache refresh", value=False)
-        no_llm = st.checkbox("Disable LLM narratives", value=False)
+        refresh = st.checkbox("Force cache refresh")
+        no_llm  = st.checkbox("Disable LLM narratives (faster)", value=True)
     with col2:
-        custom_tickers = st.text_input("Custom tickers (comma-separated, leave blank for full universe)", "")
+        custom_tickers = st.text_input("Custom tickers (comma-separated, blank = full S&P 500)")
 
     if st.button("🚀 Run AstraQuant", type="primary"):
-        import subprocess, sys
         cmd = [sys.executable, "main.py"]
         if refresh:
             cmd.append("--refresh")
@@ -344,7 +510,7 @@ elif page == "⚙️ Run Agent":
         if custom_tickers.strip():
             tickers = [t.strip().upper() for t in custom_tickers.split(",") if t.strip()]
             cmd += ["--tickers"] + tickers
-        with st.spinner("Running agent… (this may take several minutes for full S&P 500)"):
+        with st.spinner("Running… (may take a few minutes for full S&P 500)"):
             result = subprocess.run(cmd, capture_output=True, text=True, cwd=os.getcwd())
         if result.returncode == 0:
             st.success("Run completed!")
@@ -354,39 +520,62 @@ elif page == "⚙️ Run Agent":
         with st.expander("Output"):
             st.code(result.stdout + result.stderr)
 
-# ── About ──────────────────────────────────────────────────────────────────────
-elif page == "ℹ️ About":
+
+# ── About page ─────────────────────────────────────────────────────────────────
+
+def page_about():
     st.title("ℹ️ About AstraQuant")
     st.markdown("""
-## AstraQuant – Institutional Portfolio Intelligence Agent
+## AstraQuant – Institutional Portfolio Intelligence
 
 Built with 100% free, open-source tools.
 
+### Supported Brokers
+| Broker | Status |
+|--------|--------|
+| Robinhood | ✅ Live |
+| Alpaca | ✅ Live (paper + real) |
+| Interactive Brokers | 🔜 Coming soon |
+| Charles Schwab | 🔜 Coming soon |
+
 ### Architecture
 | Layer | Tool |
-|---|---|
-| LLM | Ollama (Llama 3 / Mistral / DeepSeek) |
-| Market Data | yfinance (Yahoo Finance) |
-| Broker | Robinhood via robin-stocks |
+|-------|------|
+| LLM | Ollama (Llama 3 / Mistral) |
+| Market Data | yfinance |
 | Optimiser | scipy (SLSQP) |
-| Signals | pandas + numpy |
+| Auth | bcrypt + SQLite |
+| Secrets | Fernet encryption |
 | UI | Streamlit |
 
-### Agent Design
-- **Research Agent** – company thesis, moat analysis
-- **Valuation Agent** – intrinsic value, margin of safety
-- **Risk Agent** – stop-loss, take-profit, risk triggers
-- **PM Agent** – final portfolio decision memo
-- **Trader Daemon** – autonomous buy/sell execution via Robinhood
-
 ### Trading Logic
-1. Every 30 min during market hours, the daemon checks all open positions
-2. **Sell signals**: profit ≥ 12% → take profit | loss ≥ 7% → stop-loss | dropped from model + news not positive → rebalance
-3. **Buy signals**: AstraQuant-recommended tickers not yet held, sized by target weight, gated by news sentiment
-4. All trades logged to `outputs/trades/`
+1. Every 30 min during market hours, daemon checks all positions
+2. **Sell**: profit ≥ 12% → take profit | loss ≥ 7% → stop-loss
+3. **Buy**: AstraQuant picks not yet held, sized by target weight
+4. News sentiment gates all buys
 
 ### Disclaimer
-This system provides **educational analysis only**.
-You retain full responsibility for all investment decisions.
-Paper-trading mode is the default — set `paper_trading: false` in `config.yaml` to enable real orders.
+Educational analysis only. You retain full responsibility for all investment decisions.
 """)
+
+
+# ── Main router ────────────────────────────────────────────────────────────────
+
+if not is_logged_in():
+    page_login()
+else:
+    page = render_sidebar()
+    if page == "📊 Portfolio":
+        page_portfolio()
+    elif page == "📈 Live Positions":
+        page_live_positions()
+    elif page == "📋 Runs History":
+        page_runs_history()
+    elif page == "⚙️ Run Agent":
+        page_run_agent()
+    elif page == "🔗 Broker Settings":
+        page_broker_settings()
+    elif page == "👤 Account":
+        page_account()
+    elif page == "ℹ️ About":
+        page_about()
