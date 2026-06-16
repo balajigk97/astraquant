@@ -30,20 +30,30 @@ def enabled() -> bool:
     return bool(_token() and _chat_id())
 
 
-def send(text: str, parse_mode: str = "HTML") -> bool:
-    """Send a message. Returns True on success, False if disabled or failed."""
+def send(text: str, parse_mode: str = "HTML", _retries: int = 3) -> bool:
+    """Send a message with retry + backoff. Returns True on success."""
     if not enabled():
         return False
-    try:
-        r = requests.post(
-            _BASE.format(token=_token()),
-            json={"chat_id": _chat_id(), "text": text, "parse_mode": parse_mode},
-            timeout=10,
-        )
-        return r.ok
-    except Exception as e:
-        print(f"  [TG] send failed: {e}")
-        return False
+    url = _BASE.format(token=_token())
+    payload = {"chat_id": _chat_id(), "text": text, "parse_mode": parse_mode}
+    for attempt in range(_retries):
+        try:
+            r = requests.post(url, json=payload, timeout=8)
+            if r.ok:
+                return True
+            if r.status_code == 429:
+                retry_after = int(r.headers.get("Retry-After", 5))
+                import time; time.sleep(retry_after)
+                continue
+            print(f"  [TG] HTTP {r.status_code} on attempt {attempt + 1}")
+        except requests.exceptions.Timeout:
+            print(f"  [TG] timeout on attempt {attempt + 1}")
+        except Exception as e:
+            print(f"  [TG] send failed on attempt {attempt + 1}: {e}")
+            break
+        if attempt < _retries - 1:
+            import time; time.sleep(2 ** attempt)
+    return False
 
 
 # ── Formatted alert helpers ────────────────────────────────────────────────────

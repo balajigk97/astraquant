@@ -181,15 +181,27 @@ def run_news_monitor_loop(interval_minutes: int = 15):
     """
     Blocking loop — call this in a background thread from trader.py.
     Checks news every `interval_minutes` during market hours.
+    Survives individual check failures; raises after 10 consecutive errors
+    so the parent can restart the thread.
     """
     import time
     print(f"[NEWS] Monitor started — checking every {interval_minutes} min during market hours.")
+    consecutive_errors = 0
     while True:
         if is_market_hours():
             try:
                 n = check_news_once()
                 if n:
                     print(f"[NEWS] {n} alert(s) sent.")
+                consecutive_errors = 0
             except Exception as e:
-                print(f"[NEWS] Error: {e}")
+                consecutive_errors += 1
+                print(f"[NEWS] Error #{consecutive_errors}: {e}")
+                if consecutive_errors >= 10:
+                    print("[NEWS] 10 consecutive errors — thread exiting for restart.")
+                    _send("⚠️ <b>News monitor</b>: 10 consecutive errors, restarting thread")
+                    return
+                backoff = min(consecutive_errors * 30, 300)
+                time.sleep(backoff)
+                continue
         time.sleep(interval_minutes * 60)

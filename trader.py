@@ -20,9 +20,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
+import subprocess
 import sys
 import time
 import threading
+import traceback
 from datetime import datetime
 
 try:
@@ -30,6 +33,8 @@ try:
     EASTERN = pytz.timezone("US/Eastern")
 except ImportError:
     EASTERN = None
+
+_shutdown = threading.Event()
 
 from dotenv import load_dotenv
 load_dotenv()   # read .env before anything else
@@ -119,6 +124,62 @@ def print_status():
     return bal, positions
 
 
+def _install_signal_handlers():
+    """Handle SIGTERM (launchd/systemd stop) as a clean shutdown."""
+    def _on_term(signum, frame):
+        print(f"\n[DAEMON] Received signal {signum} — shutting down …")
+        _shutdown.set()
+    signal.signal(signal.SIGTERM, _on_term)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _on_term)
+
+
+def _start_news_thread() -> threading.Thread:
+    t = threading.Thread(
+        target=run_news_monitor_loop, args=(15,), daemon=True, name="news-monitor"
+    )
+    t.start()
+    print("[NEWS] Real-time news monitor started (every 15 min).")
+    return t
+
+
+def _ensure_news_thread(thread: threading.Thread) -> threading.Thread:
+    """Restart the news thread if it died."""
+    if thread.is_alive():
+        return thread
+    print("[NEWS] Monitor thread died — restarting …")
+    tg.alert_error("news_monitor", "Thread died and was restarted")
+    return _start_news_thread()
+
+
+def _run_pick_regen(today_str: str) -> str:
+    """Run main.py to regenerate picks. Returns today_str on success, empty on failure."""
+    print("[DAEMON] Regenerating AstraQuant picks for today …")
+    try:
+        result = subprocess.run(
+            [sys.executable, "main.py", "--no-llm"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            timeout=300,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "unknown error")[-500:]
+            print(f"[DAEMON] Pick regen exited with code {result.returncode}: {err}")
+            tg.alert_error("pick_regen", f"exit code {result.returncode}: {err}")
+            return today_str
+        print("[DAEMON] Picks regenerated successfully.")
+        return today_str
+    except subprocess.TimeoutExpired:
+        print("[DAEMON] Pick regen timed out (300s limit)")
+        tg.alert_error("pick_regen", "Timed out after 300s")
+        return today_str
+    except Exception as e:
+        print(f"[DAEMON] Pick regen failed: {e}")
+        tg.alert_error("pick_regen", str(e))
+        return today_str
+
+
 def main():
     global _market_was_open
     print(BANNER)
@@ -154,14 +215,10 @@ def main():
             print("⚠️   Market is currently closed — running cycle anyway (--once mode).\n")
         run_trading_cycle(cfg)
     else:
-        # Start real-time news monitor in background thread
-        news_thread = threading.Thread(
-            target=run_news_monitor_loop, args=(15,), daemon=True, name="news-monitor"
-        )
-        news_thread.start()
-        print("[NEWS] Real-time news monitor started (every 15 min).")
+        _install_signal_handlers()
 
-        # Notify Telegram that daemon started
+        news_thread = _start_news_thread()
+
         tg.alert_daemon_started(mode, interval_min)
         if not tg.enabled():
             print("[TG] Telegram not configured — add TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID to .env for phone alerts.")
@@ -169,36 +226,33 @@ def main():
         print(f"[DAEMON] Checking every {interval_min} min during market hours (9:35–15:30 ET).")
         print("[DAEMON] Press Ctrl+C to stop.\n")
 
-        try:
-            while True:
+        consecutive_errors = 0
+
+        while not _shutdown.is_set():
+            try:
                 global _brief_sent_today, _regen_done_today
                 open_now = is_market_open()
                 now_et = datetime.now(EASTERN) if EASTERN else datetime.now()
                 today_str = now_et.strftime("%Y-%m-%d")
 
+                news_thread = _ensure_news_thread(news_thread)
+
                 # Regenerate picks at 8:30 AM ET (once per day, weekdays only)
                 if (EASTERN and now_et.weekday() < 5
                         and now_et.hour == _REGEN_H and now_et.minute < _REGEN_M + interval_min
                         and _regen_done_today != today_str):
-                    print("[DAEMON] Regenerating AstraQuant picks for today …")
-                    try:
-                        import subprocess
-                        subprocess.run(
-                            [sys.executable, "main.py", "--no-llm"],
-                            cwd=os.path.dirname(os.path.abspath(__file__)),
-                            timeout=300,
-                        )
-                        _regen_done_today = today_str
-                        print("[DAEMON] Picks regenerated successfully.")
-                    except Exception as e:
-                        print(f"[DAEMON] Pick regen failed: {e}")
+                    _regen_done_today = _run_pick_regen(today_str)
 
                 # Daily brief at 9:00 AM ET (once per day, weekdays only)
                 if (EASTERN and now_et.weekday() < 5
                         and now_et.hour == _BRIEF_H and now_et.minute < _BRIEF_M + interval_min
                         and _brief_sent_today != today_str):
                     print("[DAEMON] Sending daily top-10 brief via Telegram …")
-                    send_daily_brief()
+                    try:
+                        send_daily_brief()
+                    except Exception as e:
+                        print(f"[DAEMON] Daily brief failed: {e}")
+                        tg.alert_error("daily_brief", str(e))
                     _brief_sent_today = today_str
 
                 # Market-open transition alert
@@ -216,10 +270,25 @@ def main():
                     now_str = now_et.strftime("%H:%M")
                     print(f"[DAEMON] Market closed ({now_str} {tz_label}) — sleeping {interval_min} min …")
 
-                time.sleep(interval_min * 60)
-        except KeyboardInterrupt:
-            print("\n[DAEMON] Stopped by user.")
-            tg.send("🛑 <b>AstraQuant Daemon stopped</b> (manual)")
+                consecutive_errors = 0
+
+            except KeyboardInterrupt:
+                break
+            except Exception:
+                consecutive_errors += 1
+                tb = traceback.format_exc()
+                print(f"[DAEMON] Loop error #{consecutive_errors}:\n{tb}")
+                tg.alert_error("daemon_loop", tb[-500:])
+                if consecutive_errors >= 5:
+                    backoff = min(consecutive_errors * 60, 600)
+                    print(f"[DAEMON] {consecutive_errors} consecutive errors — backing off {backoff}s")
+                    _shutdown.wait(backoff)
+                    continue
+
+            _shutdown.wait(interval_min * 60)
+
+        print("\n[DAEMON] Shutting down …")
+        tg.send("🛑 <b>AstraQuant Daemon stopped</b>")
 
     rh_client.logout()
     print("[TRADER] Done.")

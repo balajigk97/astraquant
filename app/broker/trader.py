@@ -46,21 +46,40 @@ def _load_latest_allocation() -> dict | None:
 
 
 def _log_trade(action: str, symbol: str, details: dict) -> dict:
-    os.makedirs(_TRADE_LOG_DIR, exist_ok=True)
     entry = {"timestamp_utc": _utc_now(), "action": action, "symbol": symbol, **details}
-    date_str = datetime.utcnow().strftime("%Y%m%d")
-    log_path = os.path.join(_TRADE_LOG_DIR, f"trades_{date_str}.json")
-    existing: list = []
-    if os.path.exists(log_path):
-        try:
-            with open(log_path) as f:
-                existing = json.load(f)
-        except Exception:
-            existing = []
-    existing.append(entry)
-    with open(log_path, "w") as f:
-        json.dump(existing, f, indent=2)
+    try:
+        os.makedirs(_TRADE_LOG_DIR, exist_ok=True)
+        date_str = datetime.utcnow().strftime("%Y%m%d")
+        log_path = os.path.join(_TRADE_LOG_DIR, f"trades_{date_str}.json")
+        existing: list = []
+        if os.path.exists(log_path):
+            try:
+                with open(log_path) as f:
+                    existing = json.load(f)
+            except Exception:
+                existing = []
+        existing.append(entry)
+        with open(log_path, "w") as f:
+            json.dump(existing, f, indent=2)
+    except Exception as e:
+        print(f"  [LOG] Failed to write trade log: {e}")
+        tg.alert_error("trade_log", f"{action} {symbol}: {e}")
     return entry
+
+
+def _check_order(order: dict, action: str, symbol: str) -> bool:
+    """Returns True if order succeeded, False if it errored/was rejected."""
+    status = order.get("status", "")
+    if status == "error":
+        err = order.get("error", "unknown")
+        print(f"  ⚠️  ORDER FAILED: {action} {symbol} — {err}")
+        tg.alert_error(f"order_{action.lower()}", f"{symbol}: {err}")
+        return False
+    if status == "rejected":
+        print(f"  ⚠️  ORDER REJECTED: {action} {symbol}")
+        tg.alert_error(f"order_{action.lower()}", f"{symbol}: order rejected")
+        return False
+    return True
 
 
 # ── PDT guard ─────────────────────────────────────────────────────────────────
@@ -158,6 +177,7 @@ def check_and_sell(cfg: dict, dry_run: bool = True) -> list[dict]:
             tag = "[DRY-RUN SELL]" if dry_run else "[SELL]"
             print(f"  {tag} {sym:6s}  pnl={pnl:+.1%}  qty={qty:.4f}  → {reason}")
             order = sell_position(sym, qty, dry_run=dry_run)
+            _check_order(order, "SELL", sym)
             tg.alert_sell(sym, pnl, qty, reason, dry_run=dry_run)
             entry = _log_trade("SELL", sym, {
                 "reason": reason,
@@ -237,6 +257,8 @@ def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
         print(f"  {tag} {sym:6s}  ${dollars:.2f}  weight={weight:.2%}  news={score:+.2f} ({news['sentiment']})")
 
         order = buy_fractional(sym, dollars, dry_run=dry_run)
+        if not _check_order(order, "BUY", sym):
+            continue
         buying_power -= dollars
 
         tg.alert_buy(sym, dollars, weight, score, news["sentiment"], dry_run=dry_run)
