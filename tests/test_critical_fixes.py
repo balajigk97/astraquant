@@ -299,6 +299,43 @@ class TestTraderPDTAndSizing(unittest.TestCase):
         self.assertEqual(actions, [])
         m_buy.assert_not_called()
 
+    def test_check_and_buy_prioritizes_alpha_on_tied_weights_and_skips_sold_today(self):
+        from app.broker import trader as tr
+        from app.broker import robinhood as rh_mod
+
+        cfg = {
+            "portfolio": {"cash_buffer_min": 0.05},
+            "trading": {
+                "no_margin": True,
+                "max_daily_buy_dollars": 200.0,
+                "min_news_score": -0.10,
+                "max_position_dollars": 200.0,
+                "min_position_dollars": 25.0,
+            },
+        }
+        # All tied at 5% weight; TOP has highest alpha, SOLD was just sold on stop-loss
+        alloc = {
+            "weights": {"LOW": 0.05, "SOLD": 0.05, "TOP": 0.05},
+            "position_meta": {
+                "LOW": {"alpha_score": 0.5},
+                "SOLD": {"alpha_score": 4.0},
+                "TOP": {"alpha_score": 3.5},
+            },
+            "risk_gate": {"pass": True},
+        }
+        balances = {"cash": 1000.0, "equity": 4000.0, "market_value": 3000.0, "margin_buying_power": 2000.0}
+
+        with mock.patch.object(tr, "_load_latest_allocation", return_value=alloc), \
+             mock.patch.object(rh_mod, "get_account_balances", return_value=balances), \
+             mock.patch.object(tr, "get_positions", return_value=[]), \
+             mock.patch.object(tr, "get_news_sentiment", return_value={"score": 0.1, "sentiment": "neutral", "articles": []}), \
+             mock.patch.object(tr, "buy_fractional", return_value={"status": "DRY_RUN"}), \
+             mock.patch.object(tr.tg, "alert_buy"), \
+             mock.patch.object(tr, "_log_trade", side_effect=lambda a, s, d: {"action": a, "symbol": s, **d}):
+            actions = tr.check_and_buy(cfg, dry_run=True, exclude_symbols={"SOLD"})
+
+        self.assertEqual([a["symbol"] for a in actions], ["TOP"])
+
     def test_check_and_sell_skips_zero_price_unquoted_positions(self):
         from app.broker import trader as tr
 

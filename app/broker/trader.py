@@ -122,6 +122,23 @@ def _get_today_buys_from_log() -> set[str]:
     return bought
 
 
+def _get_today_sells_from_log() -> set[str]:
+    """Return symbols sold today (US/Eastern) on live trades so we don't immediately re-buy them."""
+    date_str = _today_et().replace("-", "")
+    log_path = os.path.join(_TRADE_LOG_DIR, f"trades_{date_str}.json")
+    sold = set()
+    if os.path.exists(log_path):
+        try:
+            with open(log_path) as f:
+                entries = json.load(f)
+            for e in entries:
+                if e.get("action") == "SELL" and not e.get("dry_run", True):
+                    sold.add(e["symbol"])
+        except Exception:
+            pass
+    return sold
+
+
 def _get_today_buy_spend_from_log() -> float:
     """Return total dollars already spent on live BUY orders today (US/Eastern)."""
     date_str = _today_et().replace("-", "")
@@ -257,7 +274,11 @@ def check_and_sell(cfg: dict, dry_run: bool = True) -> list[dict]:
 
 # ── Buy logic ─────────────────────────────────────────────────────────────────
 
-def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
+def check_and_buy(
+    cfg: dict,
+    dry_run: bool = True,
+    exclude_symbols: set[str] | None = None,
+) -> list[dict]:
     """
     For each AstraQuant-recommended ticker not already held:
       1. Strictly NO MARGIN — only spends real positive cash balance
@@ -301,7 +322,9 @@ def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
     deployable_cash = min(cash_after_reserve, remaining_budget)
 
     held = {p["symbol"] for p in get_positions()}
+    sold_today = set(exclude_symbols or set()) | (set() if dry_run else _get_today_sells_from_log())
     target_weights: dict[str, float] = allocation.get("weights", {})
+    pos_meta: dict[str, dict] = allocation.get("position_meta", {})
     actions = []
 
     print(
@@ -314,13 +337,23 @@ def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
         print(f"  [BUY] Deployable cash (${deployable_cash:.2f}) below minimum order (${min_pos_dollars:.2f}) — skipping buys.")
         return []
 
-    for sym, weight in sorted(target_weights.items(), key=lambda x: -x[1]):
+    # Prioritize highest weight, breaking ties by highest AlphaScore so budget goes to top conviction picks first
+    ordered_candidates = sorted(
+        target_weights.items(),
+        key=lambda x: (round(x[1], 6), float(pos_meta.get(x[0], {}).get("alpha_score", 0.0))),
+        reverse=True,
+    )
+
+    for sym, weight in ordered_candidates:
         if deployable_cash < min_pos_dollars:
             print(f"  [BUY] Budget/cash limit reached (${deployable_cash:.2f} remaining) — stopping buys.")
             break
 
         if sym in held:
             print(f"  [SKIP] {sym}: already held")
+            continue
+        if sym in sold_today:
+            print(f"  [SKIP] {sym}: sold earlier today — avoiding same-day re-entry")
             continue
 
         news = get_news_sentiment(sym)
@@ -378,9 +411,10 @@ def run_trading_cycle(cfg: dict) -> dict:
 
     print("\n── Checking exits (PDT-safe) ───────────────────────")
     sells = check_and_sell(cfg, dry_run=dry_run)
+    sold_syms = {s["symbol"] for s in sells if s.get("symbol")}
 
     print("\n── Checking entries ────────────────────────────────")
-    buys = check_and_buy(cfg, dry_run=dry_run)
+    buys = check_and_buy(cfg, dry_run=dry_run, exclude_symbols=sold_syms)
 
     # Send cycle summary to Telegram
     from app.broker.robinhood import get_account_balances

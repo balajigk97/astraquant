@@ -22,14 +22,14 @@ def _shrunk_covariance(returns: pd.DataFrame, tickers: list[str], shrinkage: flo
     sub = returns[tickers].tail(252).dropna(how="all")
     if len(sub) < 20:
         return None
-    sub = sub.fillna(0.0)
+    sub = sub.fillna(0.0).clip(-0.5, 0.5)
     cov = np.cov(sub.to_numpy(dtype=float), rowvar=False)
     if cov.ndim == 0:
         cov = np.array([[float(cov)]], dtype=float)
-    cov = np.nan_to_num(cov, nan=0.0) * 252.0
+    cov = np.nan_to_num(cov, nan=0.0, posinf=0.0, neginf=0.0) * 252.0
     diag = np.diag(np.diag(cov))
     shrunk = (1.0 - shrinkage) * cov + shrinkage * diag + np.eye(len(tickers)) * 1e-6
-    return shrunk
+    return np.ascontiguousarray(shrunk, dtype=float)
 
 
 def build_portfolio(
@@ -180,12 +180,14 @@ def build_portfolio(
     if cov is not None:
         cov_mode = "shrunk_covariance"
         def obj(w):
-            port_var = float(w @ cov @ w)
-            return -(np.dot(w, alpha)) + 2.0 * port_var + 0.02 * np.sum(w * w)
+            w_arr = np.asarray(w, dtype=float)
+            port_var = float(np.einsum("i,ij,j->", w_arr, cov, w_arr))
+            return -float(np.dot(w_arr, alpha)) + 2.0 * port_var + 0.02 * float(np.dot(w_arr, w_arr))
     else:
         cov_mode = "diagonal_vol_proxy"
         def obj(w):
-            return -(np.dot(w, utility)) + 0.02 * np.sum(w * w)
+            w_arr = np.asarray(w, dtype=float)
+            return -float(np.dot(w_arr, utility)) + 0.02 * float(np.dot(w_arr, w_arr))
 
     try:
         res = minimize(obj, w0, method="SLSQP", bounds=bounds, constraints=cons, options={"maxiter": 500, "ftol": 1e-9})
@@ -262,9 +264,18 @@ def build_portfolio(
             "sector": sectors.get(tk),
         }
 
+    # Sort by weight descending, breaking ties (e.g. multiple 5% capped stocks) by AlphaScore descending
+    sorted_weights = dict(
+        sorted(
+            weights.items(),
+            key=lambda kv: (round(kv[1], 6), position_meta.get(kv[0], {}).get("alpha_score", 0.0)),
+            reverse=True,
+        )
+    )
+
     return {
-        "cash_weight": float(max(0.0, 1.0 - sum(weights.values()))),
-        "weights": dict(sorted(weights.items(), key=lambda kv: kv[1], reverse=True)),
+        "cash_weight": float(max(0.0, 1.0 - sum(sorted_weights.values()))),
+        "weights": sorted_weights,
         "position_meta": position_meta,
         "notes": {
             "optimizer_success": success,
