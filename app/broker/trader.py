@@ -122,6 +122,23 @@ def _get_today_buys_from_log() -> set[str]:
     return bought
 
 
+def _get_today_buy_spend_from_log() -> float:
+    """Return total dollars already spent on live BUY orders today (US/Eastern)."""
+    date_str = _today_et().replace("-", "")
+    log_path = os.path.join(_TRADE_LOG_DIR, f"trades_{date_str}.json")
+    total = 0.0
+    if os.path.exists(log_path):
+        try:
+            with open(log_path) as f:
+                entries = json.load(f)
+            for e in entries:
+                if e.get("action") == "BUY" and not e.get("dry_run", True):
+                    total += float(e.get("dollars") or 0.0)
+        except Exception:
+            pass
+    return total
+
+
 def _get_today_buys_from_robinhood() -> tuple[set[str], bool]:
     """
     Fetch today's buy orders from Robinhood — catches manually placed orders too.
@@ -187,6 +204,11 @@ def check_and_sell(cfg: dict, dry_run: bool = True) -> list[dict]:
         sym = pos["symbol"]
         pnl = pos["pnl_pct"]
         qty = pos["quantity"]
+        price = float(pos.get("current_price") or 0.0)
+
+        if price <= 0.0:
+            print(f"  [SKIP] {sym}: current price is $0.00 (unquoted/delisted) — skipping exit check")
+            continue
 
         reason = None
         if pnl >= profit_target:
@@ -238,17 +260,20 @@ def check_and_sell(cfg: dict, dry_run: bool = True) -> list[dict]:
 def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
     """
     For each AstraQuant-recommended ticker not already held:
-      1. Check news sentiment (skip if too negative)
-      2. Size position by target weight × total equity (capped at max_position_dollars)
-      3. Place fractional market buy while preserving portfolio.cash_buffer_min
+      1. Strictly NO MARGIN — only spends real positive cash balance
+      2. Respects both portfolio.cash_buffer_min AND trading.max_daily_buy_dollars (default $500)
+      3. Checks news sentiment (skip if too negative)
+      4. Sizes position by target weight × total equity (capped at max_position_dollars & remaining budget)
+      5. Places fractional market buy
     """
     tcfg = cfg.get("trading", {})
     pcfg = cfg.get("portfolio", {})
-    min_news_score  = tcfg.get("min_news_score", -0.10)
-    max_pos_dollars = tcfg.get("max_position_dollars", 500.0)
-    min_pos_dollars = tcfg.get("min_position_dollars", 25.0)
-    use_llm_news    = tcfg.get("llm_news_sentiment", False)
-    cash_buffer_min = float(pcfg.get("cash_buffer_min", 0.05))
+    min_news_score        = tcfg.get("min_news_score", -0.10)
+    max_pos_dollars       = float(tcfg.get("max_position_dollars", 500.0))
+    min_pos_dollars       = float(tcfg.get("min_position_dollars", 25.0))
+    max_daily_buy_dollars = float(tcfg.get("max_daily_buy_dollars", 500.0))
+    use_llm_news          = tcfg.get("llm_news_sentiment", False)
+    cash_buffer_min       = float(pcfg.get("cash_buffer_min", 0.05))
 
     allocation = _load_latest_allocation()
     if not allocation:
@@ -263,24 +288,37 @@ def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
 
     from app.broker.robinhood import get_account_balances
     balances = get_account_balances()
-    buying_power  = balances["cash"]
-    total_capital = balances["equity"]
+    # Strictly real cash only — NEVER use margin_buying_power
+    buying_power  = max(0.0, float(balances.get("cash") or 0.0))
+    total_capital = float(balances.get("equity") or 0.0)
     if total_capital <= 0:
         total_capital = buying_power
 
     min_cash_reserve = total_capital * cash_buffer_min
-    deployable_cash  = max(0.0, buying_power - min_cash_reserve)
+    cash_after_reserve = max(0.0, buying_power - min_cash_reserve)
+    spent_today = 0.0 if dry_run else _get_today_buy_spend_from_log()
+    remaining_budget = max(0.0, max_daily_buy_dollars - spent_today)
+    deployable_cash = min(cash_after_reserve, remaining_budget)
 
     held = {p["symbol"] for p in get_positions()}
     target_weights: dict[str, float] = allocation.get("weights", {})
     actions = []
 
     print(
-        f"  Cash: ${buying_power:,.2f}  |  Reserve ({cash_buffer_min:.0%}): ${min_cash_reserve:,.2f}  "
-        f"|  Deployable: ${deployable_cash:,.2f}  |  Total equity: ${total_capital:,.2f}"
+        f"  Real Cash (No Margin): ${buying_power:,.2f}  |  Reserve ({cash_buffer_min:.0%}): ${min_cash_reserve:,.2f}  "
+        f"|  Max Budget: ${max_daily_buy_dollars:,.2f} (spent: ${spent_today:,.2f})  "
+        f"|  Deployable: ${deployable_cash:,.2f}"
     )
 
+    if deployable_cash < min_pos_dollars:
+        print(f"  [BUY] Deployable cash (${deployable_cash:.2f}) below minimum order (${min_pos_dollars:.2f}) — skipping buys.")
+        return []
+
     for sym, weight in sorted(target_weights.items(), key=lambda x: -x[1]):
+        if deployable_cash < min_pos_dollars:
+            print(f"  [BUY] Budget/cash limit reached (${deployable_cash:.2f} remaining) — stopping buys.")
+            break
+
         if sym in held:
             print(f"  [SKIP] {sym}: already held")
             continue
@@ -291,11 +329,11 @@ def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
             print(f"  [SKIP] {sym}: news too negative (score={score:+.2f}, '{news['sentiment']}')")
             continue
 
-        dollars = min(total_capital * weight, max_pos_dollars)
+        dollars = round(min(total_capital * weight, max_pos_dollars, deployable_cash), 2)
         if dollars < min_pos_dollars:
             print(f"  [SKIP] {sym}: size ${dollars:.2f} below minimum ${min_pos_dollars:.2f}")
             continue
-        if dollars > deployable_cash:
+        if dollars > deployable_cash + 1e-6:
             print(f"  [SKIP] {sym}: need ${dollars:.2f} but only ${deployable_cash:.2f} deployable cash available")
             continue
 
@@ -305,8 +343,8 @@ def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
         order = buy_fractional(sym, dollars, dry_run=dry_run)
         if not _check_order(order, "BUY", sym):
             continue
-        buying_power -= dollars
-        deployable_cash -= dollars
+        buying_power = round(buying_power - dollars, 2)
+        deployable_cash = round(deployable_cash - dollars, 2)
 
         tg.alert_buy(sym, dollars, weight, score, news["sentiment"], dry_run=dry_run)
 

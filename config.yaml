@@ -75,7 +75,9 @@ trading:
   min_news_score: -0.10        # Skip buy if news sentiment score < -0.10
   llm_news_sentiment: false    # Use Ollama LLM to score news (needs llm.enabled: true)
 
-  # ── Position sizing ─────────────────────────────────────────────────────────
+  # ── Position sizing & cash limits (NO MARGIN) ───────────────────────────────
+  no_margin: true              # Strictly spend real cash only (never margin buying power)
+  max_daily_buy_dollars: 500.0 # Hard cap on total new buy spend (max $500 from real cash)
   max_position_dollars: 500.0  # Cap any single buy at $500
   min_position_dollars: 25.0   # Min buy size (Robinhood fractional minimum)
 

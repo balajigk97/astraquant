@@ -55,16 +55,21 @@ def get_account_balances() -> dict:
     """
     _check()
     try:
-        acct = rh.profiles.load_account_profile()
-        port = rh.profiles.load_portfolio_profile()
-        cash  = float(acct.get("cash") or acct.get("portfolio_cash") or 0)
+        acct = rh.profiles.load_account_profile() or {}
+        port = rh.profiles.load_portfolio_profile() or {}
+        raw_cash = acct.get("cash")
+        if raw_cash is None:
+            raw_cash = acct.get("portfolio_cash") or 0
+        cash_held = float(acct.get("cash_held_for_orders") or 0)
+        # Strictly spendable non-margin cash (never negative, excludes cash reserved for open orders)
+        cash = max(0.0, float(raw_cash) - cash_held)
         equity = float(port.get("equity") or 0)
         market_value = float(port.get("market_value") or 0)
         return {
-            "cash": cash,               # real spendable cash (matches Robinhood app)
+            "cash": cash,               # real spendable cash (no margin, excludes pending orders)
             "equity": equity,           # total account value (cash + stocks)
             "market_value": market_value,  # current value of open stock positions
-            "margin_buying_power": float(acct.get("buying_power") or 0),  # includes margin (do not use for sizing)
+            "margin_buying_power": float(acct.get("buying_power") or 0),  # includes margin (NEVER use)
         }
     except Exception as e:
         print(f"  [RH] balances error: {e}")

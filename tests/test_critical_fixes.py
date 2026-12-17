@@ -243,37 +243,77 @@ class TestTraderPDTAndSizing(unittest.TestCase):
         m_sell.assert_not_called()
         m_err.assert_called_once()
 
-    def test_check_and_buy_respects_cash_buffer_and_continues_loop(self):
+    def test_check_and_buy_enforces_no_margin_and_500_total_budget_cap(self):
         from app.broker import trader as tr
         from app.broker import robinhood as rh_mod
 
         cfg = {
-            "portfolio": {"cash_buffer_min": 0.10},  # $1000 reserve on $10k equity
+            "portfolio": {"cash_buffer_min": 0.05},
             "trading": {
+                "no_margin": True,
+                "max_daily_buy_dollars": 500.0,
                 "min_news_score": -0.10,
                 "max_position_dollars": 500.0,
                 "min_position_dollars": 25.0,
             },
         }
-        # BIG wants $500 (too big for $200 deployable), SMALL wants $100 (fits!)
+        # 6 stocks × 5% on $2,305.83 equity = $115.29 each ($691.74 uncapped),
+        # but total spend MUST cap at <= $500.00 from real cash (never margin).
         alloc = {
-            "weights": {"BIG": 0.05, "SMALL": 0.01},
+            "weights": {f"S{i}": 0.05 for i in range(6)},
             "risk_gate": {"pass": True},
         }
-        balances = {"cash": 1200.0, "equity": 10000.0, "market_value": 8800.0, "margin_buying_power": 1200.0}
+        balances = {"cash": 878.18, "equity": 2305.83, "market_value": 1427.65, "margin_buying_power": 2904.57}
 
         with mock.patch.object(tr, "_load_latest_allocation", return_value=alloc), \
              mock.patch.object(rh_mod, "get_account_balances", return_value=balances), \
              mock.patch.object(tr, "get_positions", return_value=[]), \
-             mock.patch.object(tr, "get_news_sentiment", return_value={"score": 0.2, "sentiment": "positive", "articles": []}), \
-             mock.patch.object(tr, "buy_fractional", return_value={"status": "DRY_RUN"}) as m_buy, \
+             mock.patch.object(tr, "get_news_sentiment", return_value={"score": 0.1, "sentiment": "neutral", "articles": []}), \
+             mock.patch.object(tr, "buy_fractional", return_value={"status": "DRY_RUN"}), \
              mock.patch.object(tr.tg, "alert_buy"), \
              mock.patch.object(tr, "_log_trade", side_effect=lambda a, s, d: {"action": a, "symbol": s, **d}):
             actions = tr.check_and_buy(cfg, dry_run=True)
 
-        self.assertEqual(len(actions), 1)
-        self.assertEqual(actions[0]["symbol"], "SMALL")
-        m_buy.assert_called_once_with("SMALL", 100.0, dry_run=True)
+        total_spent = sum(a["dollars"] for a in actions)
+        self.assertLessEqual(total_spent, 500.0 + 1e-6)
+        self.assertAlmostEqual(total_spent, 500.0, places=2)
+
+    def test_check_and_buy_never_uses_margin_when_cash_is_zero(self):
+        from app.broker import trader as tr
+        from app.broker import robinhood as rh_mod
+
+        cfg = {
+            "portfolio": {"cash_buffer_min": 0.05},
+            "trading": {"no_margin": True, "max_daily_buy_dollars": 500.0, "min_position_dollars": 25.0},
+        }
+        alloc = {"weights": {"AAPL": 0.05}, "risk_gate": {"pass": True}}
+        # $0 real cash, $5,000 margin buying power -> MUST NOT buy anything
+        balances = {"cash": 0.0, "equity": 2000.0, "market_value": 2000.0, "margin_buying_power": 5000.0}
+
+        with mock.patch.object(tr, "_load_latest_allocation", return_value=alloc), \
+             mock.patch.object(rh_mod, "get_account_balances", return_value=balances), \
+             mock.patch.object(tr, "get_positions", return_value=[]), \
+             mock.patch.object(tr, "buy_fractional") as m_buy:
+            actions = tr.check_and_buy(cfg, dry_run=False)
+
+        self.assertEqual(actions, [])
+        m_buy.assert_not_called()
+
+    def test_check_and_sell_skips_zero_price_unquoted_positions(self):
+        from app.broker import trader as tr
+
+        cfg = {"trading": {"profit_target_pct": 0.12, "stop_loss_pct": 0.07}}
+        positions = [
+            {"symbol": "CLEUF", "pnl_pct": -1.0, "quantity": 10.0, "avg_cost": 553.36, "current_price": 0.0},
+        ]
+        with mock.patch.object(tr, "_load_latest_allocation", return_value={"weights": {}}), \
+             mock.patch.object(tr, "_pdt_protected_today", return_value=(set(), True)), \
+             mock.patch.object(tr, "get_positions", return_value=positions), \
+             mock.patch.object(tr, "sell_position") as m_sell:
+            actions = tr.check_and_sell(cfg, dry_run=False)
+
+        self.assertEqual(actions, [])
+        m_sell.assert_not_called()
 
 
 class TestDaemonAndConfigHygiene(unittest.TestCase):
