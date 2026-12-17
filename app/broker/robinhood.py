@@ -109,8 +109,14 @@ def get_positions() -> list[dict]:
             })
 
         if symbols:
-            prices = rh.get_latest_price(symbols, priceType="ask_price", includeExtendedHours=False)
-            for pos, price_str in zip(positions, prices):
+            prices = rh.get_latest_price(symbols, priceType="bid_price", includeExtendedHours=False) or []
+            fallback_prices = None
+            for idx, pos in enumerate(positions):
+                price_str = prices[idx] if idx < len(prices) else None
+                if not price_str:
+                    if fallback_prices is None:
+                        fallback_prices = rh.get_latest_price(symbols, includeExtendedHours=False) or []
+                    price_str = fallback_prices[idx] if idx < len(fallback_prices) else None
                 if price_str:
                     price = float(price_str)
                     pos["current_price"] = price
@@ -126,39 +132,93 @@ def get_positions() -> list[dict]:
 
 # ── Orders ────────────────────────────────────────────────────────────────────
 
+def _parse_order_response(order, symbol: str, **extra) -> dict:
+    """Validate a robin_stocks order response; detect silent API errors."""
+    if not isinstance(order, dict):
+        return {
+            "status": "error",
+            "symbol": symbol,
+            "error": f"Empty or invalid broker response: {order!r}",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            **extra,
+        }
+
+    # robin_stocks returns error dicts (e.g. {'detail': ...}) without raising
+    err_detail = (
+        order.get("detail")
+        or order.get("non_field_errors")
+        or order.get("reject_reason")
+        or order.get("error")
+    )
+    order_id = order.get("id")
+    if err_detail or not order_id:
+        err_msg = str(err_detail) if err_detail else f"Missing order id in response: {order}"
+        return {
+            "status": "error",
+            "symbol": symbol,
+            "error": err_msg,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            **extra,
+        }
+
+    state = str(order.get("state") or "submitted").lower()
+    if state in ("rejected", "failed", "cancelled", "canceled"):
+        return {
+            "status": "rejected" if state == "rejected" else "error",
+            "symbol": symbol,
+            "order_id": order_id,
+            "error": f"Order state: {state}",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            **extra,
+        }
+
+    return {
+        "status": "submitted",
+        "symbol": symbol,
+        "order_id": order_id,
+        "state": state,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        **extra,
+    }
+
+
 def buy_fractional(symbol: str, dollars: float, dry_run: bool = True) -> dict:
     """Buy $dollars of symbol as a fractional-share market order."""
     _check()
+    amount = round(float(dollars), 2)
     if dry_run:
-        return {"status": "DRY_RUN", "symbol": symbol, "dollars": dollars,
+        return {"status": "DRY_RUN", "symbol": symbol, "dollars": amount,
                 "timestamp_utc": datetime.now(timezone.utc).isoformat()}
     try:
-        order = rh.order_buy_fractional_by_price(symbol, dollars, timeInForce="gfd")
-        return {
-            "status": "submitted",
-            "symbol": symbol,
-            "dollars": dollars,
-            "order_id": (order or {}).get("id"),
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        }
+        order = rh.order_buy_fractional_by_price(symbol, amount, timeInForce="gfd")
+        return _parse_order_response(order, symbol, dollars=amount)
     except Exception as e:
-        return {"status": "error", "symbol": symbol, "error": str(e)}
+        return {"status": "error", "symbol": symbol, "dollars": amount, "error": str(e)}
+
+
+def sell_fractional_by_price(symbol: str, dollars: float, dry_run: bool = True) -> dict:
+    """Sell $dollars worth of symbol as a fractional-share market order."""
+    _check()
+    amount = round(float(dollars), 2)
+    if dry_run:
+        return {"status": "DRY_RUN", "symbol": symbol, "dollars": amount,
+                "timestamp_utc": datetime.now(timezone.utc).isoformat()}
+    try:
+        order = rh.order_sell_fractional_by_price(symbol, amount, timeInForce="gfd")
+        return _parse_order_response(order, symbol, dollars=amount)
+    except Exception as e:
+        return {"status": "error", "symbol": symbol, "dollars": amount, "error": str(e)}
 
 
 def sell_position(symbol: str, quantity: float, dry_run: bool = True) -> dict:
     """Sell the full quantity of symbol as a fractional-share market order."""
     _check()
+    qty = float(quantity)
     if dry_run:
-        return {"status": "DRY_RUN", "symbol": symbol, "quantity": quantity,
+        return {"status": "DRY_RUN", "symbol": symbol, "quantity": qty,
                 "timestamp_utc": datetime.now(timezone.utc).isoformat()}
     try:
-        order = rh.order_sell_fractional_shares_by_quantity(symbol, quantity, timeInForce="gfd")
-        return {
-            "status": "submitted",
-            "symbol": symbol,
-            "quantity": quantity,
-            "order_id": (order or {}).get("id"),
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        }
+        order = rh.order_sell_fractional_shares_by_quantity(symbol, qty, timeInForce="gfd")
+        return _parse_order_response(order, symbol, quantity=qty)
     except Exception as e:
-        return {"status": "error", "symbol": symbol, "error": str(e)}
+        return {"status": "error", "symbol": symbol, "quantity": qty, "error": str(e)}

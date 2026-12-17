@@ -7,6 +7,7 @@ universe:
   local_csv_path: "data/watchlist.csv"   # full S&P500 + NASDAQ (4400+ tickers)
   include_watchlist: false
   watchlist_csv_path: "data/watchlist.csv"
+  exclude_warrants_units: true # Filter 5-letter NASDAQ SPAC warrants/units/rights
   max_tickers: 503             # S&P 500 for first run; set to 4500 for full NASDAQ
 
 data:
@@ -15,6 +16,8 @@ data:
   price_interval: "1d"
   cache_dir: "data/cache"
   refresh_cache: false
+  price_cache_ttl_hours: 18    # Auto-expire cached prices after N hours
+  fundamentals_cache_ttl_days: 7
   min_history_days: 252
 
 portfolio:
@@ -42,8 +45,9 @@ risk:
   allow_unclassified_sector: true
 
 llm:
-  provider: "ollama"           # ollama | none
-  model: "llama3"              # any model pulled in Ollama
+  provider: "ollama"           # ollama | gemini | none
+  model: "llama3"              # Ollama model (or Gemini model when provider: gemini)
+  gemini_model: "gemini-4-hydrogen" # Used when provider: gemini (needs GEMINI_API_KEY in .env)
   base_url: "http://localhost:11434"
   enabled: true                # set false to skip LLM narratives
   timeout: 120

@@ -1,5 +1,8 @@
-# Credentials — NEVER commit these
+# Credentials & user DB — NEVER commit these
 .env
+data/users.db
+data/.fernet.key
+*.db
 
 # Python
 .venv/

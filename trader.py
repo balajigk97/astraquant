@@ -28,11 +28,12 @@ import threading
 import traceback
 from datetime import datetime
 
-try:
-    import pytz
-    EASTERN = pytz.timezone("US/Eastern")
-except ImportError:
-    EASTERN = None
+from app.market_hours import (
+    EASTERN,
+    is_market_open as _nyse_is_market_open,
+    is_trading_day,
+    now_eastern,
+)
 
 _shutdown = threading.Event()
 
@@ -64,20 +65,14 @@ _regen_done_today: str = ""     # track date of last model regen to avoid duplic
 
 
 def is_market_open() -> bool:
-    if EASTERN is None:
-        return True
-    now = datetime.now(EASTERN)
-    if now.weekday() >= 5:
-        return False
-    t_open  = now.replace(hour=_OPEN_H,  minute=_OPEN_M,  second=0, microsecond=0)
-    t_close = now.replace(hour=_CLOSE_H, minute=_CLOSE_M, second=0, microsecond=0)
-    return t_open <= now <= t_close
+    return _nyse_is_market_open()
 
 
 def parse_args():
     p = argparse.ArgumentParser(description="AstraQuant Autonomous Trader")
     p.add_argument("--once",   action="store_true", help="Run one cycle and exit")
-    p.add_argument("--live",   action="store_true", help="Enable LIVE trading (default: paper)")
+    p.add_argument("--live",   action="store_true", help="Force LIVE trading (overrides config.yaml)")
+    p.add_argument("--paper",  action="store_true", help="Force PAPER trading (overrides config.yaml)")
     p.add_argument("--status", action="store_true", help="Print account status and exit")
     p.add_argument("--config", default="config.yaml")
     return p.parse_args()
@@ -153,13 +148,13 @@ def _ensure_news_thread(thread: threading.Thread) -> threading.Thread:
 
 
 def _run_pick_regen(today_str: str) -> str:
-    """Run main.py to regenerate picks. Returns today_str on success, empty on failure."""
+    """Run main.py with fresh market data to regenerate picks. Returns today_str on success, empty on failure."""
     print("[DAEMON] Regenerating AstraQuant picks for today …")
     try:
         result = subprocess.run(
-            [sys.executable, "main.py", "--no-llm"],
+            [sys.executable, "main.py", "--no-llm", "--refresh"],
             cwd=os.path.dirname(os.path.abspath(__file__)),
-            timeout=300,
+            timeout=600,
             capture_output=True,
             text=True,
         )
@@ -167,17 +162,17 @@ def _run_pick_regen(today_str: str) -> str:
             err = (result.stderr or result.stdout or "unknown error")[-500:]
             print(f"[DAEMON] Pick regen exited with code {result.returncode}: {err}")
             tg.alert_error("pick_regen", f"exit code {result.returncode}: {err}")
-            return today_str
+            return ""
         print("[DAEMON] Picks regenerated successfully.")
         return today_str
     except subprocess.TimeoutExpired:
-        print("[DAEMON] Pick regen timed out (300s limit)")
-        tg.alert_error("pick_regen", "Timed out after 300s")
-        return today_str
+        print("[DAEMON] Pick regen timed out (600s limit)")
+        tg.alert_error("pick_regen", "Timed out after 600s")
+        return ""
     except Exception as e:
         print(f"[DAEMON] Pick regen failed: {e}")
         tg.alert_error("pick_regen", str(e))
-        return today_str
+        return ""
 
 
 def main():
@@ -187,13 +182,20 @@ def main():
     cfg = load_config(args.config)
 
     cfg.setdefault("trading", {})
+    if args.live and args.paper:
+        print("❌  Cannot specify both --live and --paper.")
+        sys.exit(1)
     if args.live:
         cfg["trading"]["paper_trading"] = False
+    elif args.paper:
+        cfg["trading"]["paper_trading"] = True
+    is_live = not bool(cfg["trading"].get("paper_trading", True))
+
+    if is_live:
         print("⚠️   LIVE TRADING MODE — real orders will be placed on Robinhood!\n")
     else:
-        cfg["trading"]["paper_trading"] = True
         print("ℹ️   PAPER TRADING MODE — simulated orders only.\n"
-              "    Run with --live to enable real trading.\n")
+              "    Run with --live (or set trading.paper_trading: false) to enable real trading.\n")
 
     print("[ AUTH ] Connecting to Robinhood …")
     if not do_login():
@@ -208,7 +210,7 @@ def main():
         return
 
     interval_min = cfg["trading"].get("check_interval_minutes", 30)
-    mode = "LIVE" if args.live else "PAPER"
+    mode = "LIVE" if is_live else "PAPER"
 
     if args.once:
         if not is_market_open():
@@ -227,25 +229,35 @@ def main():
         print("[DAEMON] Press Ctrl+C to stop.\n")
 
         consecutive_errors = 0
+        regen_attempts_date = ""
+        regen_attempts = 0
 
         while not _shutdown.is_set():
             try:
                 global _brief_sent_today, _regen_done_today
                 open_now = is_market_open()
-                now_et = datetime.now(EASTERN) if EASTERN else datetime.now()
+                now_et = now_eastern()
                 today_str = now_et.strftime("%Y-%m-%d")
+                now_mins = now_et.hour * 60 + now_et.minute
+                trading_today = is_trading_day(now_et.date())
+
+                if regen_attempts_date != today_str:
+                    regen_attempts_date = today_str
+                    regen_attempts = 0
 
                 news_thread = _ensure_news_thread(news_thread)
 
-                # Regenerate picks at 8:30 AM ET (once per day, weekdays only)
-                if (EASTERN and now_et.weekday() < 5
-                        and now_et.hour == _REGEN_H and now_et.minute < _REGEN_M + interval_min
-                        and _regen_done_today != today_str):
+                # Regenerate picks between 8:30 AM and 9:35 AM ET (once per trading day, max 2 retries)
+                if (EASTERN and trading_today
+                        and (_REGEN_H * 60 + _REGEN_M) <= now_mins < (_OPEN_H * 60 + _OPEN_M)
+                        and _regen_done_today != today_str
+                        and regen_attempts < 2):
+                    regen_attempts += 1
                     _regen_done_today = _run_pick_regen(today_str)
 
-                # Daily brief at 9:00 AM ET (once per day, weekdays only)
-                if (EASTERN and now_et.weekday() < 5
-                        and now_et.hour == _BRIEF_H and now_et.minute < _BRIEF_M + interval_min
+                # Daily brief between 9:00 AM and 9:35 AM ET (once per trading day)
+                if (EASTERN and trading_today
+                        and (_BRIEF_H * 60 + _BRIEF_M) <= now_mins < (_OPEN_H * 60 + _OPEN_M)
                         and _brief_sent_today != today_str):
                     print("[DAEMON] Sending daily top-10 brief via Telegram …")
                     try:

@@ -13,15 +13,41 @@ _KEY_PATH = Path(__file__).parents[2] / "data" / ".fernet.key"
 
 
 def _fernet() -> Fernet:
-    """Load or create the encryption key used to store broker secrets."""
+    """Load or atomically create the encryption key (0600) used to store secrets."""
     _KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
     if _KEY_PATH.exists():
         key = _KEY_PATH.read_bytes()
     else:
         key = Fernet.generate_key()
-        _KEY_PATH.write_bytes(key)
-        os.chmod(_KEY_PATH, 0o600)
+        try:
+            fd = os.open(str(_KEY_PATH), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(key)
+        except FileExistsError:
+            key = _KEY_PATH.read_bytes()
     return Fernet(key)
+
+
+_ENC_PREFIX = "enc:"
+
+
+def _encrypt_secret(value: str) -> str:
+    if not value:
+        return ""
+    if value.startswith(_ENC_PREFIX):
+        return value
+    return _ENC_PREFIX + _fernet().encrypt(value.encode()).decode()
+
+
+def _decrypt_secret(value: str) -> str:
+    if not value:
+        return ""
+    if not value.startswith(_ENC_PREFIX):
+        return value  # backward-compatible with legacy plaintext values
+    try:
+        return _fernet().decrypt(value[len(_ENC_PREFIX):].encode()).decode()
+    except Exception:
+        return ""
 
 
 def get_conn() -> sqlite3.Connection:
@@ -103,6 +129,12 @@ def get_user(user_id: int) -> dict | None:
     return dict(row) if row else None
 
 
+def count_users() -> int:
+    with get_conn() as conn:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+    return int(row["cnt"]) if row else 0
+
+
 # ── Broker credentials ────────────────────────────────────────────────────────
 
 def save_broker_creds(user_id: int, broker: str, creds: dict):
@@ -153,7 +185,12 @@ def get_settings(user_id: int) -> dict:
         row = conn.execute(
             "SELECT * FROM user_settings WHERE user_id=?", (user_id,)
         ).fetchone()
-    return dict(row) if row else {}
+    if not row:
+        return {}
+    out = dict(row)
+    if out.get("telegram_token"):
+        out["telegram_token"] = _decrypt_secret(str(out["telegram_token"]))
+    return out
 
 
 def save_settings(user_id: int, **kwargs):
@@ -162,6 +199,8 @@ def save_settings(user_id: int, **kwargs):
     fields = {k: v for k, v in kwargs.items() if k in allowed}
     if not fields:
         return
+    if "telegram_token" in fields:
+        fields["telegram_token"] = _encrypt_secret(str(fields["telegram_token"] or ""))
     sets = ", ".join(f"{k}=?" for k in fields)
     with get_conn() as conn:
         conn.execute(

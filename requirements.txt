@@ -11,7 +11,12 @@ pyarrow>=14.0.0
 streamlit>=1.32.0
 plotly>=5.18.0
 ollama>=0.1.8
-# ── Trading / Robinhood ──────────────────────────────────────────────────────
+google-genai>=1.0.0       # Optional: Google Gemini API (3.8+ on Python 3.10+)
+# ── Auth / Secrets (ui.py + app/auth/db.py) ──────────────────────────────────
+bcrypt>=4.0.0             # Password hashing
+cryptography>=42.0.0      # Fernet encryption for broker credentials
+# ── Trading / Brokers ────────────────────────────────────────────────────────
 robin-stocks>=3.0.4       # Robinhood API client
+alpaca-py>=0.28.0         # Official Alpaca broker API client
 python-dotenv>=1.0.0      # Load .env credentials
 pytz>=2024.1              # Market-hours timezone checks

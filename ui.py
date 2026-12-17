@@ -3,7 +3,7 @@ AstraQuant – Multi-user Streamlit Dashboard
 """
 from __future__ import annotations
 
-import glob, json, os, subprocess, sys
+import glob, json, os, re, subprocess, sys
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from app.auth.db import (
-    authenticate, create_user, get_settings, save_settings,
+    authenticate, count_users, create_user, get_settings, save_settings,
     save_broker_creds, load_broker_creds, list_connected_brokers,
     delete_broker_creds,
 )
@@ -75,25 +75,32 @@ def page_login():
                 st.error("Invalid email or password.")
 
     with tab_register:
-        with st.form("register_form"):
-            name      = st.text_input("Full Name")
-            email_r   = st.text_input("Email", key="reg_email")
-            pw1       = st.text_input("Password", type="password", key="reg_pw1")
-            pw2       = st.text_input("Confirm Password", type="password", key="reg_pw2")
-            submitted_r = st.form_submit_button("Create Account", use_container_width=True, type="primary")
-        if submitted_r:
-            if not name or not email_r or not pw1:
-                st.error("All fields are required.")
-            elif pw1 != pw2:
-                st.error("Passwords do not match.")
-            elif len(pw1) < 8:
-                st.error("Password must be at least 8 characters.")
-            else:
-                uid = create_user(email_r, name, pw1)
-                if uid:
-                    st.success("Account created! Please sign in.")
+        allow_signup = count_users() == 0 or os.getenv("ASTRAQUANT_ALLOW_SIGNUP", "").lower() == "true"
+        if not allow_signup:
+            st.info(
+                "Account registration is locked because an administrator account already exists. "
+                "Set `ASTRAQUANT_ALLOW_SIGNUP=true` in `.env` to enable new signups."
+            )
+        else:
+            with st.form("register_form"):
+                name      = st.text_input("Full Name")
+                email_r   = st.text_input("Email", key="reg_email")
+                pw1       = st.text_input("Password", type="password", key="reg_pw1")
+                pw2       = st.text_input("Confirm Password", type="password", key="reg_pw2")
+                submitted_r = st.form_submit_button("Create Account", use_container_width=True, type="primary")
+            if submitted_r:
+                if not name or not email_r or not pw1:
+                    st.error("All fields are required.")
+                elif pw1 != pw2:
+                    st.error("Passwords do not match.")
+                elif len(pw1) < 8:
+                    st.error("Password must be at least 8 characters.")
                 else:
-                    st.error("Email already registered.")
+                    uid = create_user(email_r, name, pw1)
+                    if uid:
+                        st.success("Account created! Please sign in.")
+                    else:
+                        st.error("Email already registered.")
 
 
 # ── Data loaders ───────────────────────────────────────────────────────────────
@@ -130,7 +137,7 @@ def load_trade_log():
                 trades.extend(json.load(f))
         except Exception:
             pass
-    return list(reversed(trades))
+    return sorted(trades, key=lambda t: t.get("timestamp_utc", ""), reverse=True)
 
 
 # ── Sidebar ────────────────────────────────────────────────────────────────────
@@ -232,7 +239,14 @@ def page_live_positions():
         st.info("No broker connected yet. Go to **🔗 Broker Settings** to connect your account.")
         return
 
-    broker_key = connected[0]
+    if len(connected) > 1:
+        broker_key = st.selectbox(
+            "Select Broker",
+            connected,
+            format_func=lambda k: f"{BROKERS.get(k, {}).get('logo', '')} {BROKERS.get(k, {}).get('label', k)}",
+        )
+    else:
+        broker_key = connected[0]
     broker_info = BROKERS.get(broker_key, {})
     st.markdown(f"**Broker:** {broker_info.get('logo','')} {broker_info.get('label', broker_key)}")
 
@@ -277,6 +291,9 @@ def page_live_positions():
             })
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
+        user_settings = get_settings(uid)
+        pt_pct = float(user_settings.get("profit_target", 0.12)) * 100
+        sl_pct = float(user_settings.get("stop_loss", 0.07)) * 100
         pnls = [p["pnl_pct"] * 100 for p in positions]
         syms = [p["symbol"] for p in positions]
         colors = ["green" if v >= 0 else "red" for v in pnls]
@@ -285,9 +302,9 @@ def page_live_positions():
             yaxis_title="P&L (%)", xaxis_title="Symbol",
             margin=dict(t=10, b=10),
             shapes=[
-                dict(type="line", x0=-0.5, x1=len(syms)-0.5, y0=12,  y1=12,
+                dict(type="line", x0=-0.5, x1=len(syms)-0.5, y0=pt_pct,  y1=pt_pct,
                      line=dict(color="gold", dash="dash", width=1.5)),
-                dict(type="line", x0=-0.5, x1=len(syms)-0.5, y0=-7,  y1=-7,
+                dict(type="line", x0=-0.5, x1=len(syms)-0.5, y0=-sl_pct, y1=-sl_pct,
                      line=dict(color="red",  dash="dash", width=1.5)),
             ],
         )
@@ -300,7 +317,7 @@ def page_live_positions():
     trades = load_trade_log()
     if trades:
         rows = []
-        for t in reversed(trades):
+        for t in trades:
             order = t.get("order", {})
             rows.append({
                 "Time (UTC)": t.get("timestamp_utc","")[:19],
@@ -508,8 +525,12 @@ def page_run_agent():
         if no_llm:
             cmd.append("--no-llm")
         if custom_tickers.strip():
-            tickers = [t.strip().upper() for t in custom_tickers.split(",") if t.strip()]
-            cmd += ["--tickers"] + tickers
+            raw_tickers = [t.strip().upper() for t in custom_tickers.split(",") if t.strip()]
+            invalid = [t for t in raw_tickers if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", t)]
+            if invalid:
+                st.error(f"Invalid ticker symbol(s): {', '.join(invalid)}")
+                return
+            cmd += ["--tickers"] + raw_tickers
         with st.spinner("Running… (may take a few minutes for full S&P 500)"):
             result = subprocess.run(cmd, capture_output=True, text=True, cwd=os.getcwd())
         if result.returncode == 0:

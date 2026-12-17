@@ -12,6 +12,11 @@ def _normalize_ticker(t: str) -> str:
     return t.replace(".", "-").strip().upper()
 
 
+def _is_warrant_or_unit(ticker: str) -> bool:
+    """Filter 5-letter NASDAQ SPAC warrants (W), units (U), and rights (R)."""
+    return len(ticker) == 5 and ticker.isalpha() and ticker[-1] in ("W", "U", "R")
+
+
 def _load_sp500_from_wikipedia() -> pd.DataFrame:
     r = requests.get(WIKI_SP500_URL, headers=_HEADERS, timeout=30)
     r.raise_for_status()
@@ -72,6 +77,13 @@ def build_universe(cfg: dict) -> dict:
 
     uni = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["Ticker"])
     uni = uni[uni["Ticker"].notna() & (uni["Ticker"].str.len() > 0)]
+
+    if cfg["universe"].get("exclude_warrants_units", True):
+        before = len(uni)
+        uni = uni[~uni["Ticker"].map(_is_warrant_or_unit)]
+        dropped = before - len(uni)
+        if dropped:
+            print(f"  Filtered {dropped} warrant/unit/right tickers")
 
     max_n = int(cfg["universe"].get("max_tickers", 600))
     uni = uni.head(max_n)

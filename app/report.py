@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import numpy as np
-from datetime import datetime
+from datetime import datetime, timezone
 
 from app.utils import fmt_pct, fmt_f
 
@@ -28,7 +28,7 @@ def write_markdown_report(
 
     L += [
         f"# AstraQuant – Portfolio Report",
-        f"**{cfg['project']['name']}**  |  Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+        f"**{cfg['project']['name']}**  |  Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         "",
         "> ⚠️ **Disclaimer**: This report is for educational and decision-support purposes only.",
         "> You retain full responsibility for all investment decisions.",
@@ -50,6 +50,7 @@ def write_markdown_report(
         f"| Cash Buffer | {fmt_pct(cash)} |",
         f"| Risk Gate | {'✅ PASSED' if risk['pass'] else '❌ FAILED'} |",
         f"| Port Vol Proxy (ann.) | {fmt_pct(risk.get('port_vol_proxy', 0))} |",
+        f"| Port Vol Actual (cov, ann.) | {fmt_pct(risk['port_vol_actual']) if risk.get('port_vol_actual') is not None else '—'} |",
         f"| Allocations File | `{alloc_path}` |",
         "",
     ]
@@ -90,9 +91,11 @@ def write_markdown_report(
         alpha = meta.get("alpha_score", "—")
         vol = meta.get("vol_ann", "—")
         dd = meta.get("max_dd", "—")
-        pe = meta.get("pe") or "—"
-        roe = meta.get("roe") or "—"
-        L += [f"| {i} | **{tk}** | {sec} | {fmt_pct(w)} | {conv}/10 | {fmt_f(alpha, 3)} | {fmt_pct(vol)} | {fmt_pct(dd)} | {pe} | {fmt_pct(roe) if roe != '—' else '—'} |"]
+        pe = meta.get("pe")
+        pe_str = pe if pe is not None else "—"
+        roe = meta.get("roe")
+        roe_str = fmt_pct(roe) if roe is not None else "—"
+        L += [f"| {i} | **{tk}** | {sec} | {fmt_pct(w)} | {conv}/10 | {fmt_f(alpha, 3)} | {fmt_pct(vol)} | {fmt_pct(dd)} | {pe_str} | {roe_str} |"]
     L += [f"| | **CASH** | — | {fmt_pct(cash)} | — | — | — | — | — | — |", ""]
 
     # ── Per-Position Narratives ───────────────────────────────────────────────

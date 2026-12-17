@@ -33,8 +33,29 @@ def _today_et() -> str:
         import pytz
         et = datetime.now(pytz.timezone("US/Eastern"))
     except Exception:
-        et = datetime.utcnow()
+        et = datetime.now(timezone.utc)
     return et.strftime("%Y-%m-%d")
+
+
+def _utc_iso_to_et_date(iso_ts: str) -> str | None:
+    """Convert an ISO-8601 UTC timestamp (e.g. Robinhood created_at) to US/Eastern YYYY-MM-DD."""
+    if not iso_ts:
+        return None
+    try:
+        ts = iso_ts.strip()
+        if ts.endswith("Z"):
+            ts = ts[:-1] + "+00:00"
+        dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        try:
+            import pytz
+            dt = dt.astimezone(pytz.timezone("US/Eastern"))
+        except Exception:
+            dt = dt.astimezone(timezone.utc)
+        return dt.strftime("%Y-%m-%d")
+    except Exception:
+        return iso_ts[:10] if len(iso_ts) >= 10 else None
 
 
 def _load_latest_allocation() -> dict | None:
@@ -49,7 +70,7 @@ def _log_trade(action: str, symbol: str, details: dict) -> dict:
     entry = {"timestamp_utc": _utc_now(), "action": action, "symbol": symbol, **details}
     try:
         os.makedirs(_TRADE_LOG_DIR, exist_ok=True)
-        date_str = datetime.utcnow().strftime("%Y%m%d")
+        date_str = _today_et().replace("-", "")
         log_path = os.path.join(_TRADE_LOG_DIR, f"trades_{date_str}.json")
         existing: list = []
         if os.path.exists(log_path):
@@ -85,8 +106,8 @@ def _check_order(order: dict, action: str, symbol: str) -> bool:
 # ── PDT guard ─────────────────────────────────────────────────────────────────
 
 def _get_today_buys_from_log() -> set[str]:
-    """Return symbols bought today from our local trade log."""
-    date_str = datetime.utcnow().strftime("%Y%m%d")
+    """Return symbols bought today (US/Eastern) from our local trade log."""
+    date_str = _today_et().replace("-", "")
     log_path = os.path.join(_TRADE_LOG_DIR, f"trades_{date_str}.json")
     bought = set()
     if os.path.exists(log_path):
@@ -101,29 +122,37 @@ def _get_today_buys_from_log() -> set[str]:
     return bought
 
 
-def _get_today_buys_from_robinhood() -> set[str]:
-    """Fetch today's buy orders from Robinhood — catches manually placed orders too."""
+def _get_today_buys_from_robinhood() -> tuple[set[str], bool]:
+    """
+    Fetch today's buy orders from Robinhood — catches manually placed orders too.
+    Returns (bought_symbols, verified_ok).
+    """
     try:
         import robin_stocks.robinhood as rh
         today = _today_et()
         orders = rh.orders.get_all_stock_orders() or []
         bought = set()
         for o in orders:
-            created = (o.get("created_at") or "")[:10]
+            created_et = _utc_iso_to_et_date(o.get("created_at") or "")
             side = o.get("side", "")
             state = o.get("state", "")
-            if created == today and side == "buy" and state in ("filled", "partially_filled", "confirmed", "queued"):
+            if created_et == today and side == "buy" and state in ("filled", "partially_filled", "confirmed", "queued"):
                 sym = rh.get_symbol_by_url(o.get("instrument") or "")
                 if sym:
                     bought.add(sym)
-        return bought
-    except Exception:
-        return set()
+        return bought, True
+    except Exception as e:
+        print(f"  [PDT] Failed to verify Robinhood orders: {e}")
+        return set(), False
 
 
-def _pdt_protected_today() -> set[str]:
-    """Combined set of symbols bought today — selling any is a day trade."""
-    return _get_today_buys_from_log() | _get_today_buys_from_robinhood()
+def _pdt_protected_today() -> tuple[set[str], bool]:
+    """
+    Combined set of symbols bought today — selling any is a day trade.
+    Returns (bought_today, rh_verified).
+    """
+    rh_buys, rh_ok = _get_today_buys_from_robinhood()
+    return _get_today_buys_from_log() | rh_buys, rh_ok
 
 
 # ── Sell logic ────────────────────────────────────────────────────────────────
@@ -141,7 +170,13 @@ def check_and_sell(cfg: dict, dry_run: bool = True) -> list[dict]:
     allocation = _load_latest_allocation()
     recommended = set(allocation.get("weights", {}).keys()) if allocation else set()
 
-    bought_today = _pdt_protected_today()
+    bought_today, rh_verified = _pdt_protected_today()
+    if not rh_verified and not dry_run:
+        msg = "Could not verify today's Robinhood orders — skipping all live sells to protect against PDT violation."
+        print(f"  [PDT SAFE-FAIL] {msg}")
+        tg.alert_error("pdt_guard", msg)
+        return []
+
     if bought_today:
         print(f"  [PDT] Bought today (will NOT sell): {', '.join(sorted(bought_today))}")
 
@@ -152,12 +187,6 @@ def check_and_sell(cfg: dict, dry_run: bool = True) -> list[dict]:
         sym = pos["symbol"]
         pnl = pos["pnl_pct"]
         qty = pos["quantity"]
-
-        # ── PDT hard block ────────────────────────────────────────────────────
-        if sym in bought_today:
-            print(f"  [PDT BLOCK] {sym}: bought today — skipping sell to avoid day trade")
-            tg.alert_pdt_block(sym, pnl)
-            continue
 
         reason = None
         if pnl >= profit_target:
@@ -173,22 +202,31 @@ def check_and_sell(cfg: dict, dry_run: bool = True) -> list[dict]:
                     f"(news {score:+.2f} / {news['sentiment']})"
                 )
 
-        if reason:
-            tag = "[DRY-RUN SELL]" if dry_run else "[SELL]"
-            print(f"  {tag} {sym:6s}  pnl={pnl:+.1%}  qty={qty:.4f}  → {reason}")
-            order = sell_position(sym, qty, dry_run=dry_run)
-            _check_order(order, "SELL", sym)
-            tg.alert_sell(sym, pnl, qty, reason, dry_run=dry_run)
-            entry = _log_trade("SELL", sym, {
-                "reason": reason,
-                "quantity": qty,
-                "pnl_pct": round(pnl, 4),
-                "avg_cost": pos["avg_cost"],
-                "current_price": pos["current_price"],
-                "order": order,
-                "dry_run": dry_run,
-            })
-            actions.append(entry)
+        if not reason:
+            continue
+
+        # ── PDT hard block (only when a sell would actually trigger) ──────────
+        if sym in bought_today:
+            print(f"  [PDT BLOCK] {sym}: bought today — skipping sell ({reason}) to avoid day trade")
+            tg.alert_pdt_block(sym, pnl)
+            continue
+
+        tag = "[DRY-RUN SELL]" if dry_run else "[SELL]"
+        print(f"  {tag} {sym:6s}  pnl={pnl:+.1%}  qty={qty:.4f}  → {reason}")
+        order = sell_position(sym, qty, dry_run=dry_run)
+        if not _check_order(order, "SELL", sym):
+            continue
+        tg.alert_sell(sym, pnl, qty, reason, dry_run=dry_run)
+        entry = _log_trade("SELL", sym, {
+            "reason": reason,
+            "quantity": qty,
+            "pnl_pct": round(pnl, 4),
+            "avg_cost": pos["avg_cost"],
+            "current_price": pos["current_price"],
+            "order": order,
+            "dry_run": dry_run,
+        })
+        actions.append(entry)
 
     if not actions:
         print("  No sell signals.")
@@ -202,13 +240,15 @@ def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
     For each AstraQuant-recommended ticker not already held:
       1. Check news sentiment (skip if too negative)
       2. Size position by target weight × total equity (capped at max_position_dollars)
-      3. Place fractional market buy
+      3. Place fractional market buy while preserving portfolio.cash_buffer_min
     """
     tcfg = cfg.get("trading", {})
+    pcfg = cfg.get("portfolio", {})
     min_news_score  = tcfg.get("min_news_score", -0.10)
     max_pos_dollars = tcfg.get("max_position_dollars", 500.0)
     min_pos_dollars = tcfg.get("min_position_dollars", 25.0)
     use_llm_news    = tcfg.get("llm_news_sentiment", False)
+    cash_buffer_min = float(pcfg.get("cash_buffer_min", 0.05))
 
     allocation = _load_latest_allocation()
     if not allocation:
@@ -228,11 +268,17 @@ def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
     if total_capital <= 0:
         total_capital = buying_power
 
+    min_cash_reserve = total_capital * cash_buffer_min
+    deployable_cash  = max(0.0, buying_power - min_cash_reserve)
+
     held = {p["symbol"] for p in get_positions()}
     target_weights: dict[str, float] = allocation.get("weights", {})
     actions = []
 
-    print(f"  Cash: ${buying_power:,.2f}  |  Total equity: ${total_capital:,.2f}")
+    print(
+        f"  Cash: ${buying_power:,.2f}  |  Reserve ({cash_buffer_min:.0%}): ${min_cash_reserve:,.2f}  "
+        f"|  Deployable: ${deployable_cash:,.2f}  |  Total equity: ${total_capital:,.2f}"
+    )
 
     for sym, weight in sorted(target_weights.items(), key=lambda x: -x[1]):
         if sym in held:
@@ -249,9 +295,9 @@ def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
         if dollars < min_pos_dollars:
             print(f"  [SKIP] {sym}: size ${dollars:.2f} below minimum ${min_pos_dollars:.2f}")
             continue
-        if dollars > buying_power:
-            print(f"  [SKIP] {sym}: need ${dollars:.2f} but only ${buying_power:.2f} cash available")
-            break
+        if dollars > deployable_cash:
+            print(f"  [SKIP] {sym}: need ${dollars:.2f} but only ${deployable_cash:.2f} deployable cash available")
+            continue
 
         tag = "[DRY-RUN BUY]" if dry_run else "[BUY]"
         print(f"  {tag} {sym:6s}  ${dollars:.2f}  weight={weight:.2%}  news={score:+.2f} ({news['sentiment']})")
@@ -260,6 +306,7 @@ def check_and_buy(cfg: dict, dry_run: bool = True) -> list[dict]:
         if not _check_order(order, "BUY", sym):
             continue
         buying_power -= dollars
+        deployable_cash -= dollars
 
         tg.alert_buy(sym, dollars, weight, score, news["sentiment"], dry_run=dry_run)
 

@@ -8,17 +8,14 @@ Tracks seen headlines to avoid duplicate alerts.
 """
 from __future__ import annotations
 
-import os, json, glob, hashlib, requests
+import os, json, glob, hashlib, html, re, requests
+from collections import deque
 from pathlib import Path
 from datetime import datetime
 
 import yfinance as yf
 
-try:
-    import pytz
-    EASTERN = pytz.timezone("US/Eastern")
-except ImportError:
-    EASTERN = None
+from app.market_hours import EASTERN, is_news_monitor_active
 
 # ── Sentiment thresholds ──────────────────────────────────────────────────────
 ALERT_POSITIVE = 0.25   # score above this → bullish alert
@@ -31,7 +28,7 @@ _POS = {
     "boost", "gain", "gains", "bullish", "expansion", "revenue", "raises",
     "dividend", "buyback", "approved", "award", "partnership", "contract",
     "milestone", "breakthrough", "innovation", "soar", "soars", "jump", "jumps",
-    "surge", "surges", "high", "highs", "record-breaking",
+    "surge", "surges", "high", "highs", "recordbreaking",
 }
 _NEG = {
     "miss", "misses", "loss", "losses", "decline", "declines", "cut", "cuts",
@@ -41,11 +38,23 @@ _NEG = {
     "bearish", "contraction", "disappoint", "probe", "fine", "fined",
     "suspended", "halt", "halted", "crash", "crashes", "plunge", "plunges",
     "tariff", "tariffs", "sanction", "sanctions", "subpoena", "default",
-    "downside", "miss", "shortfall", "restatement",
+    "downside", "shortfall", "restatement",
 }
 
-# ── Seen headlines cache (in-memory, resets on restart) ──────────────────────
+# ── Seen headlines cache (bounded in-memory FIFO) ────────────────────────────
+_MAX_SEEN = 5000
 _seen: set[str] = set()
+_seen_order: deque[str] = deque()
+
+
+def _mark_seen(hid: str) -> None:
+    if hid in _seen:
+        return
+    if len(_seen_order) >= _MAX_SEEN:
+        oldest = _seen_order.popleft()
+        _seen.discard(oldest)
+    _seen.add(hid)
+    _seen_order.append(hid)
 
 
 def _headline_id(ticker: str, headline: str) -> str:
@@ -53,7 +62,6 @@ def _headline_id(ticker: str, headline: str) -> str:
 
 
 def _score(text: str) -> float:
-    import re
     words = set(re.sub(r"[^a-z\s]", "", text.lower()).split())
     pos = len(words & _POS)
     neg = len(words & _NEG)
@@ -135,7 +143,7 @@ def check_news_once(held: list[str] | None = None, picks: list[str] | None = Non
             hid = _headline_id(sym, title)
             if hid in _seen:
                 continue
-            _seen.add(hid)
+            _mark_seen(hid)
             new_headlines.append(title)
 
         if not new_headlines:
@@ -144,7 +152,6 @@ def check_news_once(held: list[str] | None = None, picks: list[str] | None = Non
         # Score all new headlines together
         scores = [_score(h) for h in new_headlines]
         avg    = sum(scores) / len(scores)
-        tag    = "held" if sym in held else "pick"
 
         if avg >= ALERT_POSITIVE:
             icon = "🟢"
@@ -157,10 +164,10 @@ def check_news_once(held: list[str] | None = None, picks: list[str] | None = Non
 
         is_held_str = "📌 <b>HELD</b>" if sym in held else "📋 <b>PICK</b>"
         lines = [
-            f"{icon} <b>{sym}</b> — {label} news ({is_held_str})  score: {avg:+.2f}\n"
+            f"{icon} <b>{html.escape(str(sym))}</b> — {label} news ({is_held_str})  score: {avg:+.2f}\n"
         ]
         for h in new_headlines[:4]:
-            lines.append(f"• {h}")
+            lines.append(f"• {html.escape(str(h))}")
 
         _send("\n".join(lines))
         alerts_sent += 1
@@ -172,9 +179,7 @@ def is_market_hours() -> bool:
     if EASTERN is None:
         return True
     now = datetime.now(EASTERN)
-    if now.weekday() >= 5:
-        return False
-    return now.hour * 60 + now.minute >= 9 * 60 + 25   # from 9:25 AM ET
+    return is_news_monitor_active(now)
 
 
 def run_news_monitor_loop(interval_minutes: int = 15):

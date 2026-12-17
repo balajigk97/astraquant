@@ -9,12 +9,12 @@ import argparse
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 from app.utils import load_config, ensure_dirs, utc_now_iso
 from app.universe import build_universe
-from app.data.ingest import fetch_prices_and_fundamentals
-from app.features import build_feature_table
+from app.data.ingest import fetch_prices_and_fundamentals, backfill_sectors
+from app.features import build_feature_table, compute_daily_returns
 from app.optimizer import build_portfolio
 from app.risk import run_risk_gate
 from app.report import write_markdown_report
@@ -58,7 +58,7 @@ def main():
         cfg["outputs"]["logs_dir"],
     )
 
-    run_id = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
     # ── 1. Universe ────────────────────────────────────────────────────────────
     print("[ 1/6 ] Building universe …")
@@ -76,22 +76,26 @@ def main():
     # ── 2. Data ingestion ──────────────────────────────────────────────────────
     print(f"\n[ 2/6 ] Fetching market data ({len(tickers)} tickers) …")
     market = fetch_prices_and_fundamentals(cfg, tickers)
+    sectors = backfill_sectors(sectors, market["fundamentals"])
+    universe["sectors"] = sectors
 
     # ── 3. Feature engineering ─────────────────────────────────────────────────
     print("\n[ 3/6 ] Computing signals & features …")
     feats = build_feature_table(cfg, market)
+    returns = compute_daily_returns(market["prices"])
     print(f"  Features computed for {len(feats)} tickers")
 
     # ── 4. Portfolio optimisation ──────────────────────────────────────────────
     print("\n[ 4/6 ] Running portfolio optimiser …")
-    proposal = build_portfolio(cfg, feats, sectors)
+    proposal = build_portfolio(cfg, feats, sectors, returns=returns)
     print(f"  Selected {proposal['notes']['selected_count']} positions | "
           f"Cash {proposal['cash_weight']:.2%} | "
-          f"Optimiser: {'OK' if proposal['notes']['optimizer_success'] else 'fallback'}")
+          f"Optimiser: {'OK' if proposal['notes']['optimizer_success'] else 'fallback'} "
+          f"({proposal['notes'].get('cov_mode', 'standard')})")
 
     # ── 5. Risk gate ───────────────────────────────────────────────────────────
     print("\n[ 5/6 ] Running risk gate …")
-    risk = run_risk_gate(cfg, proposal, feats, sectors)
+    risk = run_risk_gate(cfg, proposal, feats, sectors, returns=returns)
     status = "✅ PASSED" if risk["pass"] else "❌ FAILED"
     print(f"  Risk gate: {status}")
     if risk["fail_reasons"]:

@@ -29,9 +29,11 @@ class RobinhoodBroker(BrokerBase):
         return rh.get_positions()
 
     def place_order(self, symbol: str, side: str, dollars: float, dry_run: bool = True) -> dict:
+        side_norm = (side or "").lower().strip()
+        if side_norm not in ("buy", "sell"):
+            return {"status": "error", "symbol": symbol, "error": f"Invalid order side: {side!r}"}
         if dry_run:
-            return {"status": "paper_simulated", "symbol": symbol, "side": side, "dollars": dollars}
-        if side == "buy":
-            return rh.place_buy_order(symbol, dollars)
-        else:
-            return rh.place_sell_order(symbol, dollars)
+            return {"status": "paper_simulated", "symbol": symbol, "side": side_norm, "dollars": round(float(dollars), 2)}
+        if side_norm == "buy":
+            return rh.buy_fractional(symbol, dollars, dry_run=False)
+        return rh.sell_fractional_by_price(symbol, dollars, dry_run=False)

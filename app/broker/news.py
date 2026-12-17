@@ -74,23 +74,44 @@ def get_news_sentiment(ticker: str, n_articles: int = 10) -> dict:
 
 def llm_sentiment(cfg: dict, ticker: str, headlines: list[str]) -> float:
     """
-    Ask Ollama LLM to score sentiment on a -1 to +1 scale.
+    Ask configured LLM (Ollama or Gemini) to score sentiment on a -1 to +1 scale.
+    Uses structured JSON output when supported, with text fallback.
     Falls back to 0.0 if LLM is disabled or fails.
     """
-    if not cfg.get("llm", {}).get("enabled", False):
+    if not headlines or not cfg.get("llm", {}).get("enabled", False):
         return 0.0
     try:
-        from app.agents.llm import call_llm
-        prompt = (
-            f"Rate the overall stock market sentiment for {ticker} based on these recent news headlines.\n"
-            f"Headlines:\n" + "\n".join(f"- {h}" for h in headlines) +
-            "\n\nRespond with ONLY a single float between -1.0 (very negative) and +1.0 (very positive). "
-            "No explanation, just the number."
+        from app.agents.llm import call_llm, call_llm_json
+        schema = {
+            "type": "object",
+            "properties": {
+                "score": {
+                    "type": "number",
+                    "description": "Sentiment score between -1.0 (very negative) and +1.0 (very positive).",
+                }
+            },
+            "required": ["score"],
+        }
+        system_prompt = (
+            "You are a quantitative financial news sentiment scorer. "
+            "Return JSON {\"score\": <float between -1.0 and 1.0>}."
         )
-        raw = call_llm(cfg, prompt).strip()
-        # Extract first float-like token
-        import re as _re
-        m = _re.search(r"-?\d+\.?\d*", raw)
+        user_prompt = (
+            f"Rate the overall stock market sentiment for {ticker} based on these recent news headlines.\n"
+            f"Headlines:\n" + "\n".join(f"- {h}" for h in headlines)
+        )
+
+        # Prefer structured JSON output when available (Gemini / Ollama JSON mode)
+        structured = call_llm_json(cfg, system_prompt, user_prompt, schema)
+        if isinstance(structured, dict) and "score" in structured:
+            val = float(structured["score"])
+            return max(-1.0, min(1.0, val))
+
+        # Fallback to plain text response parsing
+        raw = call_llm(cfg, system_prompt, user_prompt).strip()
+        if not raw or raw.startswith("[LLM") or raw.startswith("[Unsupported"):
+            return 0.0
+        m = re.search(r"-?\d+(?:\.\d+)?", raw)
         if m:
             val = float(m.group())
             return max(-1.0, min(1.0, val))

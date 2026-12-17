@@ -24,8 +24,16 @@ fi
 # ── --stop flag ───────────────────────────────────────────────────────────────
 if [ "$1" == "--stop" ]; then
     echo "Stopping AstraQuant services..."
-    [ -f /tmp/streamlit.pid ] && kill "$(cat /tmp/streamlit.pid)" 2>/dev/null && rm /tmp/streamlit.pid && echo "  ✅ Streamlit stopped."
-    [ -f /tmp/cloudflared.pid ] && kill "$(cat /tmp/cloudflared.pid)" 2>/dev/null && rm /tmp/cloudflared.pid && echo "  ✅ Tunnel stopped."
+    if [ -f /tmp/streamlit.pid ]; then
+        kill "$(cat /tmp/streamlit.pid)" 2>/dev/null || true
+        rm -f /tmp/streamlit.pid
+        echo "  ✅ Streamlit stopped."
+    fi
+    if [ -f /tmp/cloudflared.pid ]; then
+        kill "$(cat /tmp/cloudflared.pid)" 2>/dev/null || true
+        rm -f /tmp/cloudflared.pid
+        echo "  ✅ Tunnel stopped."
+    fi
     rm -f "$URL_FILE"
     exit 0
 fi

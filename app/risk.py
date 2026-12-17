@@ -4,7 +4,13 @@ import numpy as np
 import pandas as pd
 
 
-def run_risk_gate(cfg: dict, proposal: dict, feats: pd.DataFrame, sectors: dict) -> dict:
+def run_risk_gate(
+    cfg: dict,
+    proposal: dict,
+    feats: pd.DataFrame,
+    sectors: dict,
+    returns: pd.DataFrame | None = None,
+) -> dict:
     weights = proposal["weights"]
     cash = proposal["cash_weight"]
 
@@ -13,7 +19,7 @@ def run_risk_gate(cfg: dict, proposal: dict, feats: pd.DataFrame, sectors: dict)
 
     # ── Cash buffer ──────────────────────────────────────────────────────────
     cash_min = float(cfg["portfolio"]["cash_buffer_min"])
-    if cash < cash_min:
+    if cash < cash_min - 1e-6:
         fail_reasons.append(f"Cash buffer {cash:.2%} below minimum {cash_min:.2%}")
 
     # ── Position size cap ────────────────────────────────────────────────────
@@ -22,7 +28,7 @@ def run_risk_gate(cfg: dict, proposal: dict, feats: pd.DataFrame, sectors: dict)
         if w > max_w + 1e-6:
             fail_reasons.append(f"{tk} weight {w:.2%} exceeds cap {max_w:.2%}")
 
-    # ── Portfolio volatility proxy (weighted avg individual vol) ─────────────
+    # ── Portfolio volatility (true covariance when returns available, else proxy) ──
     max_port_vol = float(cfg["risk"]["max_portfolio_vol_annual"])
     vol_list, wt_list = [], []
     for tk, w in weights.items():
@@ -35,8 +41,35 @@ def run_risk_gate(cfg: dict, proposal: dict, feats: pd.DataFrame, sectors: dict)
     port_vol_proxy = 0.0
     if wt_list:
         port_vol_proxy = float(np.dot(wt_list, vol_list) / sum(wt_list))
-        if port_vol_proxy > max_port_vol:
-            fail_reasons.append(f"Port vol proxy {port_vol_proxy:.2f} > limit {max_port_vol:.2f}")
+
+    port_vol_actual: float | None = None
+    if returns is not None and not returns.empty and weights:
+        avail = [tk for tk in weights if tk in returns.columns]
+        if avail:
+            sub = returns[avail].tail(252).fillna(0.0)
+            if len(sub) >= 20:
+                w_vec = np.array([weights[tk] for tk in avail], dtype=float)
+                cov = np.cov(sub.to_numpy(dtype=float), rowvar=False)
+                if cov.ndim == 0:
+                    cov = np.array([[float(cov)]], dtype=float)
+                port_vol_actual = float(np.sqrt(max(0.0, float(w_vec @ cov @ w_vec)) * 252.0))
+
+                # Correlation cluster warning check
+                corr_thresh = float(cfg["risk"].get("correlation_cluster_threshold", 0.80))
+                if len(avail) >= 2:
+                    corr = sub.corr().to_numpy(dtype=float)
+                    for i in range(len(avail)):
+                        for j in range(i + 1, len(avail)):
+                            c = abs(corr[i, j])
+                            if np.isfinite(c) and c > corr_thresh:
+                                warn_reasons.append(
+                                    f"High correlation ({c:.2f} > {corr_thresh:.2f}): {avail[i]} / {avail[j]}"
+                                )
+
+    vol_to_check = port_vol_actual if port_vol_actual is not None else port_vol_proxy
+    if vol_to_check > max_port_vol:
+        label = "Port vol (cov)" if port_vol_actual is not None else "Port vol proxy"
+        fail_reasons.append(f"{label} {vol_to_check:.2f} > limit {max_port_vol:.2f}")
 
     # ── Single-name drawdown cap ─────────────────────────────────────────────
     max_dd_allowed = float(cfg["risk"]["max_single_name_drawdown"])
@@ -85,6 +118,7 @@ def run_risk_gate(cfg: dict, proposal: dict, feats: pd.DataFrame, sectors: dict)
         "fail_reasons": fail_reasons,
         "warnings": warn_reasons,
         "port_vol_proxy": round(port_vol_proxy, 4),
+        "port_vol_actual": round(port_vol_actual, 4) if port_vol_actual is not None else None,
         "sector_exposure": {
             k: float(v)
             for k, v in sorted(sector_exposure.items(), key=lambda kv: kv[1], reverse=True)
